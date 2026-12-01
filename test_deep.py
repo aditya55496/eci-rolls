@@ -139,6 +139,14 @@ def main():
         check(h in rep, f"report section: {h}")
     check("E2019999" not in rep and "RAMLAL" not in rep, "report carries no EPICs or names")
 
+    check(not D.ac_flag(0.0017, 8.2) and D.ac_flag(0.3781, 2.71) and not D.ac_flag(0.05, 1.5),
+          "AC flag needs substance (>= 1 % removed) as well as |z| >= 2")
+    ex = [("S1", 26, 181, "R")]
+    check("181" in D.near_gap(ex, "S1", 26, 182) and D.near_gap(ex, "S1", 26, 190) == ""
+          and D.near_gap(ex, "S2", 26, 182) == "", "a flagged booth next to a missing booth is marked as such")
+    check("of additions" in D.women_line(("S1", 7, 1000, 100, 0, 100, 0.1, 2.0, 0.6, 0.49, 10.8, 0.0,
+                                          50, 0, 0.62, 0.05, 1.0)), "women line shows the female share of additions")
+
     item = D.deep_archive_item(S, "eci-s28-analysis", ["REPORT.md", "steps.csv"], "70-202612012300")
     check(item == {"key": "out/S28/_deep/70-202612012300", "payload": {"state": S, "keys": [
         "eci-s28-analysis/analysis/S28/deep/REPORT.md", "eci-s28-analysis/analysis/S28/deep/steps.csv"]}},

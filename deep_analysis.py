@@ -126,6 +126,29 @@ def load(hub, state, tmp):
     return rolls, got
 
 
+def ac_flag(rate, z):
+    """An AC stands out only with substance: |z| >= 2 AND at least 1 % removed (a draft->final step has almost no
+    spread, so 0.17 % scored z 8 on the full S28 run)."""
+    return abs(z) >= 2 and rate >= 0.01
+
+
+def near_gap(excluded, step, ac, part, width=2):
+    """A note when a flagged booth sits next to a booth left out for a missing PDF in the same step (booth numbers can
+    shift by one between rolls, so the missing booth's electors can surface next door as 'new' or 'removed')."""
+    for s, a, p, miss in excluded:
+        if s == step and int(a) == int(ac) and abs(int(p) - int(part)) <= width:
+            return f" [next to booth {p}, whose PDF is missing in {miss}: probably those electors, not a real change]"
+    return ""
+
+
+def women_line(r):
+    """One ac_steps row -> the report line for the female share of removals, with the female share of additions beside
+    it: the marriage-migration test (women removed here should reappear as additions elsewhere)."""
+    added = f"{r[14]:.1%}" if r[14] != "" else "n/a"
+    return (f"- {r[0]} AC {r[1]}: women {r[8]:.1%} of removed vs {r[9]:.1%} of electors (z {r[10]}, q {r[11]:.2g}); "
+            f"women {added} of additions [Confirmed statistic; cause Unknown]")
+
+
 def poisson_sf(k, lam):
     """P(X >= k) for X ~ Poisson(lam)."""
     if k <= 0:
@@ -376,20 +399,18 @@ def run(state, tmp, out):
                   f"booth range): {len(excluded)}. Each would otherwise read as a false mass removal or addition "
                   f"(excluded_booths.csv)."]
     lines += [f"- {s} AC {ac} part {p}: missing in {m}" for s, ac, p, m in excluded[:20]]
-    lines += ["", "## ACs whose removal rate is far from the others (|z| >= 2)", ""]
-    for r in sorted((r for r in ac_rows if abs(r[7]) >= 2), key=lambda r: -abs(r[7]))[:30]:
+    lines += ["", "## ACs whose removal rate is far from the others (|z| >= 2 and >= 1 % removed)", ""]
+    for r in sorted((r for r in ac_rows if ac_flag(r[6], r[7])), key=lambda r: -abs(r[7]))[:30]:
         lines.append(f"- {r[0]} AC {r[1]}: removed {r[5]:,} of {r[2]:,} ({r[6]:.2%}), z {r[7]} [Confirmed numbers; cause Unknown]")
     lines += ["", "## Women over- or under-represented among the removed (BH q < 0.01)", "",
               "Caveat: women who marry and move are removed from their parents' AC and added where they settle, so a "
               "higher female share among removals has a known benign cause. Compare with the female share of additions "
               "in the receiving ACs before reading more into it.", ""]
-    for r in sorted((r for r in ac_rows if r[11] < 0.01), key=lambda r: r[11])[:30]:
-        lines.append(f"- {r[0]} AC {r[1]}: women {r[8]:.1%} of removed vs {r[9]:.1%} of electors, z {r[10]}, q {r[11]:.2g} "
-                     f"[Confirmed statistic; cause Unknown]")
+    lines += [women_line(r) for r in sorted((r for r in ac_rows if r[11] < 0.01), key=lambda r: r[11])[:30]]
     flagged = sorted((r for r in booth_out if r[7]), key=lambda r: -r[6])[:30]
     lines += ["", f"## Booths with removal rate z >= 3 against the state ({sum(1 for r in booth_out if r[7])} flagged)", ""]
     lines += [f"- {r[0]} AC {r[1]} part {r[2]}: {r[4]} of {r[3]} removed ({r[5]:.1%}), z {r[6]} [Plausible: check booth "
-              f"reorganisation]" for r in flagged]
+              f"reorganisation]{near_gap(excluded, r[0], r[1], r[2])}" for r in flagged]
     lines += ["", "## Possible duplicate voters (same name, relation, gender, age band; different EPIC)", ""]
     base_by = {(r_, a_): n_ for r_, a_, n_ in con.execute("SELECT roll, ac, count(*) FROM v GROUP BY roll, ac").fetchall()}
     lines += [f"- {roll} AC {ac}: {g} groups, {n} records ({1000 * n / max(1, base_by.get((roll, ac), 1)):.1f} per 1,000 "
@@ -401,7 +422,7 @@ def run(state, tmp, out):
               "New EPICs only (people moving in from another AC are counted separately as transferred_in). New booths "
               "and boundary changes also add many electors at once.", ""]
     lines += [f"- {r[0]} AC {r[1]} part {r[2]}: {r[4]} of {r[3]} electors are new ({r[5]:.1%}), z {r[6]} "
-              f"[Confirmed count; cause Unknown]" for r in fl[:30]]
+              f"[Confirmed count; cause Unknown]{near_gap(excluded, r[0], r[1], r[2])}" for r in fl[:30]]
     sx = [r for r in radar if r[7]]
     lines += ["", f"## Booths with unusual sex ratios (< 700 or > 1300 women per 1000 men; {len(sx)} of {len(radar)} "
               f"booth-rolls)", "", "Caveat: cantonments, hostels, barracks and work camps skew a booth legitimately.", ""]
@@ -419,8 +440,9 @@ def run(state, tmp, out):
     lines += [f"- {r[0]} AC {r[1]} part {r[2]}: {r[4]} electors in one house, {r[5]} distinct relation names "
               f"[Plausible]" for r in houses[:30]]
     lines += ["", "## Same person-like record in more than one AC (name, relation name, gender, age band; different EPIC)",
-              ""] + [f"- {r}: {g:,} groups, {n:,} records [Plausible: namesakes and OCR spelling inflate this]"
-                     for r, g, n in cross_dups]
+              "An upper bound dominated by namesakes (common names and fathers' names across 70 ACs): context, not a "
+              "finding. Individual pairs need checking against the PDFs before anything is said about them.", ""]
+    lines += [f"- {r}: {g:,} groups, {n:,} records [Unknown: mostly namesakes]" for r, g, n in cross_dups]
     if ocr_vs:
         tot = sum(r[3] for r in ocr_vs)
         w = lambda i: sum(r[i] * r[3] for r in ocr_vs) / max(1, tot)   # noqa: E731
