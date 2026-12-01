@@ -3,16 +3,24 @@
 that has parquet. Reads parquet/<state>/<roll id>/ac_<ac>/data.parquet (bucket, via hub signed links) and writes to
 analysis/<state>/deep/ (+ Drive by the archive stage):
 
-  steps.csv            per step (GE 2024 -> 2025 DR -> 2025 FIR -> 2026 DR -> 2026 FIR): base, removed state-wide,
-                       transferred (gone from one AC, present in another), added
+  steps.csv            per step (GE 2024 -> 2025 DR -> 2025 FIR -> 2026 DR -> 2026 FIR -> 2027 DR; 2027 is the exact
+                       text layer, not OCR): base, removed state-wide, transferred (gone from one AC, present in
+                       another), added
   ac_steps.csv         per AC and step: base, deleted from the AC, of which transferred / removed state-wide, rate,
-                       z-score of the removal rate across ACs, female share removed vs base with a binomial z and a
-                       Benjamini-Hochberg q (many ACs are tested at once), age-band chi-square
-  booth_steps.csv      per AC, part and step with >= 50 electors: removal rate, z vs its AC and vs the state; flagged
-  dup_candidates.csv   per AC: groups with the same name + relation name + gender and age within 1, different EPICs
+                       z of the removal rate across ACs, female share removed vs base (binomial z, Benjamini-Hochberg q);
+                       additions: new EPICs, transferred in, female share of the new, rate and its z
+  booth_steps.csv      per booth of the older roll (>= 50 electors): removal rate, z vs the state, flag
+  booth_additions.csv  per booth of the newer roll: new EPICs, rate, z vs the state, flag (mass additions)
+  booth_radar.csv      per roll and booth: women per 1000 men (flag < 700 / > 1300), aged 100+ (Poisson vs the roll's
+                       state rate, BH q, flag), under 18, houses with > 25 electors and the largest house
+  congested_houses.csv every house number with > 25 electors (placeholders excluded) and its distinct relation names
+  dup_candidates.csv   per AC: same name + relation name + gender + age band, different EPICs
+  dup_cross_ac.csv     per roll: the same person-like record under different EPICs in different ACs
   dup_epics_cross_ac.csv  EPICs present in more than one AC of the same roll
-  ocr_vs_2027.csv      per AC: 2026 final OCR vs the 2027 text layer by EPIC (name exact, age within 1)
+  ocr_vs_2027.csv      per AC: the last OCR roll vs the 2027 text layer by EPIC (name exact, age within 1, gender)
   REPORT.md            the strongest findings, each with its numbers and a confidence tag
+Draft -> final steps: ECI's final-roll PDFs carry the draft's electors plus additions; deletions decided between draft
+and final are published in the supplement (not OCR'd, as in s1d-labs), so they surface in the next step instead.
 Private: removed_epics.parquet (EPIC, AC, part, step) for manual checking. Aggregates only in the CSVs and the report.
 
 Confidence: deletions are measured against OCR'd rolls (s1d-labs gold: v4a 98.74 % records; j5r4 GE EPIC 100 %);
