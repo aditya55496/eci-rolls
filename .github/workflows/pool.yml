@@ -1,0 +1,42 @@
+name: pool
+
+# Free GitHub Actions runners drain the eci-hub queues (s1d-labs' runner pattern): 20 jobs (the Free plan's concurrency),
+# each looping over the stages that need only the hub token (gh_pool.py). Runs on a schedule and by hand; one pool at a
+# time. Never runs on pull requests (secrets stay with this repo). Logs are public: tasks print keys and counts only.
+on:
+  schedule:
+    - cron: "15 */2 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: pool
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  work:
+    runs-on: ubuntu-latest
+    timeout-minutes: 345
+    strategy:
+      fail-fast: false
+      matrix:
+        job: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: sudo apt-get install -y -qq tesseract-ocr tesseract-ocr-hin tesseract-ocr-eng >/dev/null
+      - run: pip install -q -r requirements.txt "scrape-hub-client @ git+https://github.com/s1d-labs/runner@sdk-stable#subdirectory=sdk"
+      - run: python3 gh_pool.py
+        env:
+          SCRAPE_HUB_URL: https://eci-hub.aditya55496.workers.dev
+          SCRAPE_HUB_TOKEN: ${{ secrets.SCRAPE_HUB_TOKEN }}
+          JOB: ${{ matrix.job }}
+          JOBS: "20"
+          MAX_HOURS: "5.5"
+          ECI_STATES: S28
