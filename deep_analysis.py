@@ -413,6 +413,13 @@ def run(state, tmp, out):
     return len(acs)
 
 
+def deep_archive_item(state, project, names, tag):
+    """One archive-stage item that copies this run's outputs to Drive (the archive stage copies and md5-verifies any keys
+    it is given; derived outputs are never deleted from the bucket)."""
+    return {"key": f"out/{state}/_deep/{tag}",
+            "payload": {"state": state, "keys": [f"{project}/analysis/{state}/deep/{n}" for n in names]}}
+
+
 def main():
     from scrape_hub_client import HubClient
     state = sys.argv[1] if len(sys.argv) > 1 else "S28"
@@ -428,6 +435,12 @@ def main():
                              for name, data in out.items()])
             print(out["REPORT.md"].decode()[:3000], flush=True)
             print(f"deep analysis: {n} ACs -> analysis/{state}/deep/", flush=True)
+            # hand the outputs to the archive stage (Drive); private removed_epics.parquet goes too (Drive is private)
+            if os.environ.get("ECI_DEEP_ARCHIVE", "1") == "1":
+                import time as _t
+                from scrape_hub_client import seed_queue
+                item = deep_archive_item(state, ANALYSIS_PROJECT, sorted(out), f"{n}-{_t.strftime('%Y%m%d%H%M')}")
+                print("archive:", seed_queue(R.projects(state)["archive"], [item]), flush=True)
         hub.close()
     except BaseException as e:
         hub.close("failed", f"{type(e).__name__}: {e}"[:200])

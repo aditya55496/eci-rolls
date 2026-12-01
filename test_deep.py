@@ -131,6 +131,11 @@ def main():
         check(h in rep, f"report section: {h}")
     check("E2019999" not in rep and "RAMLAL" not in rep, "report carries no EPICs or names")
 
+    item = D.deep_archive_item(S, "eci-s28-analysis", ["REPORT.md", "steps.csv"], "70-202612012300")
+    check(item == {"key": "out/S28/_deep/70-202612012300", "payload": {"state": S, "keys": [
+        "eci-s28-analysis/analysis/S28/deep/REPORT.md", "eci-s28-analysis/analysis/S28/deep/steps.csv"]}},
+          f"deep outputs become one archive item for Drive (got {item})")
+
     print(f"\n{'ALL PASS' if not fails else str(len(fails)) + ' FAILED'}")
     raise SystemExit(1 if fails else 0)
 
