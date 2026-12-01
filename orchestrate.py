@@ -88,6 +88,15 @@ def busy(c):
     return bool(c.get("pending") or c.get("claimed"))
 
 
+def deep_due(c, last):
+    """Key of the data the state-wide deep analysis should run on now, or None: OCR, parquet and analysis are all quiet,
+    something has been analysed, and the data changed since the last run (`last` = the key that run used)."""
+    if any(busy(c[s]) for s in ("ocr", "parquet", "analysis")) or not c["analysis"].get("done"):
+        return None
+    key = f"{c['analysis']['done']}:{c['parquet']['done']}"
+    return None if (last or "").split(":failed")[0] == key else key   # a failed run is not retried on the same data
+
+
 def drained(cs):
     """Nothing pending, claimed or failed in any stage."""
     return all(not (v.get("pending") or v.get("claimed") or v.get("failed")) for v in cs.values())

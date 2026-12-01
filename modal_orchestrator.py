@@ -57,7 +57,7 @@ light_image = (
     modal.Image.debian_slim(python_version="3.12")
     .apt_install("git", "rclone")
     .pip_install("requests>=2.31", "cryptography>=42", "pymupdf>=1.24", "fonttools>=4.50",
-                 "rapidfuzz>=3.9", "pyarrow>=16",
+                 "rapidfuzz>=3.9", "pyarrow>=16", "duckdb>=1.0",
                  "scrape-hub-client @ git+https://github.com/s1d-labs/runner@sdk-stable#subdirectory=sdk")
     .env({"PYTHONPATH": "/root/app", "ECI_ARCHIVE_DOOR": "1", **_bake})   # Drive read access granted 2026-12-01
     .add_local_dir(REPO, "/root/app", copy=True,
@@ -208,6 +208,19 @@ def light_worker(state: str, stage: str, slot: int, slots: int, minutes: float, 
     return time.time() - t0
 
 
+DEEP_CORES, DEEP_MEM_GIB = 8, 32
+
+
+@app.function(image=light_image, secrets=[SECRET], timeout=3 * 3600, cpu=float(DEEP_CORES), memory=DEEP_MEM_GIB * 1024)
+def deep_worker(state: str) -> float:
+    """The state-wide deep analysis (deep_analysis.py: DuckDB over every roll of every AC). Returns wall seconds."""
+    import registry as R
+    t0 = time.time()
+    subprocess.run(["python3", "deep_analysis.py", state], cwd="/root/app", check=True,
+                   env=dict(os.environ, SCRAPE_POOL_PROJECT=R.projects(state)["analysis"]))
+    return time.time() - t0
+
+
 @app.function(image=light_image, secrets=[SECRET, *DRIVE, BILLING], timeout=6 * 3600, cpu=2.0, memory=4096,
               max_containers=1)
 def tick(state: str, acs: str, code: str, n: int, hours: float, daily_cap: float, monthly_cap: float,
@@ -278,6 +291,21 @@ def tick(state: str, acs: str, code: str, n: int, hours: float, daily_cap: float
             out["ocr_cost_usd"] = round(out["ocr_cost_usd"] + actual, 3)
         log(f"OCR: {k} containers, {items} items, {(time.time() - t0) / 60:.1f} min")
 
+    def run_deep(key):
+        rate = DEEP_CORES * O.CPU_USD_PER_CORE_H + DEEP_MEM_GIB * O.MEM_USD_PER_GIB_H
+        ok, why = reserve(rate)                      # worst case 1 h; settled to the measured time
+        if not ok:
+            ledger[f"deep:{state}"] = None           # try again on a later pass
+            log(f"deep analysis skipped, {why}")
+            return
+        try:
+            secs = deep_worker.remote(state)
+            settle(rate, secs / 3600 * rate)
+            log(f"deep analysis done on {key} in {secs / 60:.1f} min")
+        except Exception as e:  # noqa: BLE001
+            ledger[f"deep:{state}"] = key + ":failed"   # not again on the same data; a data change re-arms it
+            log(f"deep analysis failed on {key}: {str(e)[:200]}")
+
     fleets = {}                                      # stage -> [(thread, containers)]; fleets top up as work grows
 
     def running(st):
@@ -311,6 +339,12 @@ def tick(state: str, acs: str, code: str, n: int, hours: float, daily_cap: float
         if DO_OCR and now_open and pend and have < n and need > 0:
             k = max(1, min(n - have, need))
             launch("ocr", k, run_ocr, (k, pend))
+        # state-wide deep analysis once OCR, parquet and per-AC analysis are all quiet and the data changed since its last run
+        if DO_PLAN and now_open and not running("deep"):
+            key = O.deep_due(c, ledger.get(f"deep:{state}"))
+            if key:
+                ledger[f"deep:{state}"] = key
+                launch("deep", 1, run_deep, (key,))
         alive = any(t.is_alive() for lst in fleets.values() for t, _ in lst)
         mine = set(stages) | ({"ocr"} if DO_OCR else set())         # a role waits only for its own stages
         busy = any(O.busy(v) for k_, v in c.items() if k_ in mine)
