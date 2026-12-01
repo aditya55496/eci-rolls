@@ -38,10 +38,17 @@ if modal.is_local():                                     # deploy/run time only:
         _bake = {"ECI_CODE_COMMIT": checkout_commit()}
     except SystemExit:
         _bake = {}                                       # dirty checkout -> no commit -> the cron refuses OCR
-    if os.environ.get("ECI_OCR_ONLY") == "1":            # a lent account (2026-12-02): OCR only, no Drive secret
-        _bake["ECI_OCR_ONLY"] = "1"
-OCR_ONLY = os.environ.get("ECI_OCR_ONLY") == "1"
-DRIVE = [] if OCR_ONLY else [GDRIVE]                 # the lent account never holds the Drive token
+# Account role, set at deploy time (ECI_ROLE=... modal deploy) and baked into the image (2026-12-02):
+#   ""      everything (the original setup)
+#   "lent"  a lent account: OCR + planning + the stages that need no Drive; never holds the Drive token
+#   "drive" the Drive stages only (fetch_ar, archive); no OCR, no planning, so a near-empty account spends almost nothing
+ROLE = os.environ.get("ECI_ROLE") or ("lent" if os.environ.get("ECI_OCR_ONLY") == "1" else "")
+if modal.is_local() and ROLE:
+    _bake["ECI_ROLE"] = ROLE
+ROLE_STAGES = {"lent": ("fetch", "text", "parquet", "analysis"), "drive": ("fetch_ar", "archive")}
+DO_OCR = ROLE in ("", "lent")
+DO_PLAN = ROLE in ("", "lent")
+DRIVE = [GDRIVE] if ROLE in ("", "drive") else []    # only accounts that may touch Drive get the token
 
 # Containers import modal_ocr_run (and the light one orchestrate + the runners), so ship them explicitly:
 # Modal 1.x only mounts the entrypoint file itself.
@@ -283,13 +290,14 @@ def tick(state: str, acs: str, code: str, n: int, hours: float, daily_cap: float
 
     end = time.time() + TICK_MINUTES * 60
     while True:
-        if window and not OCR_ONLY:
+        if window and ROLE == "":
             O.seed_fetch(state, acs or None, None, window)
-        if not OCR_ONLY:                         # planning stays with accounts 1-2
+        if DO_PLAN:
             O.advance(state, acs or None)
         c = O.counts(state)
         now_open = time.time() < end
-        for st, (maxc, per, procs, minutes) in ({} if OCR_ONLY else LIGHT_FLEET).items():
+        stages = ROLE_STAGES.get(ROLE, tuple(LIGHT_FLEET))
+        for st, (maxc, per, procs, minutes) in ((k, LIGHT_FLEET[k]) for k in stages):
             need = math.ceil(c[st].get("pending", 0) / per) + (1 if c[st].get("claimed", 0) and not running(st) else 0)
             have = running(st)
             if now_open and need > 0 and have < maxc and (have == 0 or c[st].get("pending", 0) > have * per):
@@ -300,11 +308,12 @@ def tick(state: str, acs: str, code: str, n: int, hours: float, daily_cap: float
         pend = c["ocr"].get("pending", 0)
         have = running("ocr")
         need = math.ceil(pend / OCR_ITEMS_PER_CONTAINER)
-        if now_open and pend and have < n and need > 0:
+        if DO_OCR and now_open and pend and have < n and need > 0:
             k = max(1, min(n - have, need))
             launch("ocr", k, run_ocr, (k, pend))
         alive = any(t.is_alive() for lst in fleets.values() for t, _ in lst)
-        busy = any(O.busy(v) for k_, v in c.items() if k_ != "fetch_in")
+        mine = set(stages) | ({"ocr"} if DO_OCR else set())         # a role waits only for its own stages
+        busy = any(O.busy(v) for k_, v in c.items() if k_ in mine)
         if (not now_open and not alive) or (not alive and not busy):
             break
         time.sleep(90)

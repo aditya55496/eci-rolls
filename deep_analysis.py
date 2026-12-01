@@ -59,25 +59,75 @@ def p_two_sided(z):
     return math.erfc(abs(z) / math.sqrt(2))
 
 
-def load(hub, state, tmp):
-    """Download every AC parquet of every OCR'd roll; returns the roll ids in year order and the local glob root."""
-    P = R.projects(state)
-    rolls = R.year_order([R.roll_id(state, r) for r in R.state(state)["ocr_rolls"]] +
-                         [R.roll_id(state, r) for g in R.ocr_groups(state).values() for r in g])
-    keys = [f"{P['parquet']}/parquet/{state}/{rid}/ac_{ac}/data.parquet" for rid in rolls for ac in R.state(state)["acs"]]
+TEXT_COLS = ("part", "epic", "name", "relation_name", "age", "gender", "house_no")
+PLACEHOLDER_HOUSE = ("", "0", "00", "000", "-", ".", "nan", "none", "null", "na")
+CONGESTION = 25
+
+
+def text_to_parquet(blob, path):
+    """The exact 2027 text layer (ssrtext jsonl.gz) as a parquet shaped like the OCR rolls', so it joins the step chain."""
+    import gzip
+    import json
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    rows = []
+    for line in gzip.decompress(blob).decode().splitlines():
+        if line.strip():
+            r = json.loads(line)
+            rows.append({c: (None if r.get(c) is None else str(r.get(c))) for c in TEXT_COLS})
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    pq.write_table(pa.Table.from_pylist(rows, schema=pa.schema([(c, pa.string()) for c in TEXT_COLS])), path)
+
+
+def _fetch(hub, project, keys, tmp, convert=None):
     got = 0
     for i in range(0, len(keys), 500):
-        links = hub.read_urls(P["parquet"], keys[i:i + 500])
+        links = hub.read_urls(project, keys[i:i + 500])
         for k, url in links.items():
             try:
                 b = hubloop.get_url(url, k) if hasattr(hubloop, "get_url") else _get(url, k)
             except FileNotFoundError:
                 continue
-            path = os.path.join(tmp, k.split("/parquet/", 1)[1])
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            open(path, "wb").write(b)
+            if convert:
+                convert(k, b)
+            else:
+                path = os.path.join(tmp, k.split("/parquet/", 1)[1])
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                open(path, "wb").write(b)
             got += 1
+    return got
+
+
+def load(hub, state, tmp):
+    """Download every AC parquet of every OCR'd roll, plus the hint roll's exact text layer (2027) converted to the same
+    shape; returns the roll ids in year order and how many files arrived."""
+    P = R.projects(state)
+    st = R.state(state)
+    rolls = R.year_order([R.roll_id(state, r) for r in st["ocr_rolls"]] +
+                         [R.roll_id(state, r) for g in R.ocr_groups(state).values() for r in g])
+    keys = [f"{P['parquet']}/parquet/{state}/{rid}/ac_{ac}/data.parquet" for rid in rolls for ac in st["acs"]]
+    got = _fetch(hub, P["parquet"], keys, tmp)
+    if st.get("hint_roll"):
+        tid = R.roll_id(state, st["hint_roll"])
+
+        def conv(k, b):
+            ac = k.rsplit("/", 1)[1].split(".")[0]
+            text_to_parquet(b, os.path.join(tmp, state, tid, f"ac_{ac}", "data.parquet"))
+        got += _fetch(hub, P["text"], [f"{P['text']}/text/{tid}/{ac}.jsonl.gz" for ac in st["acs"]], tmp, conv)
+        rolls = R.year_order(rolls + [tid])
     return rolls, got
+
+
+def poisson_sf(k, lam):
+    """P(X >= k) for X ~ Poisson(lam)."""
+    if k <= 0:
+        return 1.0
+    term = math.exp(-lam)
+    cdf = term
+    for i in range(1, k):
+        term *= lam / i
+        cdf += term
+    return max(0.0, 1.0 - cdf)
 
 
 def _get(url, key):
@@ -99,12 +149,12 @@ def run(state, tmp, out):
              CAST(regexp_extract(filename, 'ac_([0-9]+)', 1) AS INT) AS ac,
              TRY_CAST(part AS INT) AS part, upper(trim(CAST(epic AS VARCHAR))) AS epic,
              trim(CAST(name AS VARCHAR)) AS name, trim(CAST(relation_name AS VARCHAR)) AS rel,
-             TRY_CAST(age AS INT) AS age,
+             TRY_CAST(age AS INT) AS age, lower(trim(CAST(house_no AS VARCHAR))) AS house,
              CASE WHEN CAST(gender AS VARCHAR) LIKE '%पुरुष%' OR upper(CAST(gender AS VARCHAR)) IN ('M','MALE') THEN 'M'
                   WHEN CAST(gender AS VARCHAR) LIKE '%महिला%' OR upper(CAST(gender AS VARCHAR)) IN ('F','FEMALE') THEN 'F'
                   WHEN CAST(gender AS VARCHAR) LIKE '%तृतीय%' THEN 'T' ELSE '?' END AS g
       FROM read_parquet('{root}/*/*/data.parquet', filename=true, union_by_name=true)
-      WHERE coalesce(not_voter_box, false) = false
+      WHERE coalesce(TRY_CAST(not_voter_box AS BOOLEAN), false) = false
     """)
     con.execute("DELETE FROM v WHERE epic IS NULL OR epic = ''")
     rolls = [r[0] for r in con.execute("SELECT DISTINCT roll FROM v").fetchall()]
@@ -112,7 +162,7 @@ def run(state, tmp, out):
     acs = sorted(r[0] for r in con.execute("SELECT DISTINCT ac FROM v").fetchall())
     lines = [f"# {state} deep analysis", "", f"ACs with data: {len(acs)}; rolls: {', '.join(rolls)}", ""]
 
-    step_rows, ac_rows, booth_rows, removed_parts = [], [], [], []
+    step_rows, ac_rows, booth_rows, removed_parts, add_rows = [], [], [], [], []
     for a, b in zip(rolls, rolls[1:]):
         step = f"{a}->{b}"
         con.execute(f"CREATE OR REPLACE TEMP TABLE A AS SELECT * FROM v WHERE roll='{a}'")
@@ -129,6 +179,20 @@ def run(state, tmp, out):
         added = con.execute("""SELECT count(*) FROM B JOIN both_acs USING (ac)
             WHERE NOT EXISTS (SELECT 1 FROM A WHERE A.epic = B.epic)""").fetchone()[0]
         step_rows.append((step, base, removed, transferred, added, round(removed / max(1, base), 5)))
+        # additions: in B's AC but not in A's same AC; "moved_in" = the EPIC was in A in another AC (a transfer in)
+        con.execute("""CREATE OR REPLACE TEMP TABLE arrived AS
+            SELECT B.*, EXISTS (SELECT 1 FROM A WHERE A.epic = B.epic) AS moved_in FROM B JOIN both_acs USING (ac)
+            WHERE NOT EXISTS (SELECT 1 FROM A WHERE A.epic = B.epic AND A.ac = B.ac)""")
+        adds = {r[0]: r[1:] for r in con.execute("""
+            SELECT ac, count(*) FILTER (WHERE NOT moved_in), count(*) FILTER (WHERE moved_in),
+                   count(*) FILTER (WHERE NOT moved_in AND g = 'F') FROM arrived GROUP BY ac""").fetchall()}
+        bsize = dict(con.execute("SELECT ac, count(*) FROM B JOIN both_acs USING (ac) GROUP BY ac").fetchall())
+        for ac, part, n, new_n in con.execute("""
+            SELECT B.ac, B.part, count(*), count(arrived.epic) FILTER (WHERE NOT arrived.moved_in)
+            FROM B JOIN both_acs USING (ac)
+            LEFT JOIN arrived ON arrived.epic = B.epic AND arrived.ac = B.ac AND arrived.part IS NOT DISTINCT FROM B.part
+            GROUP BY B.ac, B.part HAVING count(*) >= ?""", [MIN_BOOTH]).fetchall():
+            add_rows.append((step, ac, part, n, new_n, round(new_n / n, 4)))
         per = con.execute("""
             SELECT A.ac, count(*) AS base,
                    count(gone2.epic) FILTER (WHERE NOT gone2.transferred) AS removed,
@@ -149,9 +213,15 @@ def run(state, tmp, out):
             zs.append(zf)
             ps.append(p_two_sided(zf) if rem else 1.0)
         qs = bh(ps) if ps else []
-        for (ac, base_n, rem, tr, base_f, rem_f), rate, zf, q in zip(per, rates, zs, qs):
+        arates = [adds.get(r[0], (0, 0, 0))[0] / max(1, bsize.get(r[0], 0)) for r in per]
+        amu = sum(arates) / max(1, len(arates))
+        asd = math.sqrt(sum((x - amu) ** 2 for x in arates) / max(1, len(arates) - 1)) or 1e-9
+        for (ac, base_n, rem, tr, base_f, rem_f), rate, zf, q, arate in zip(per, rates, zs, qs, arates):
+            new_n, in_n, new_f = adds.get(ac, (0, 0, 0))
             ac_rows.append((step, ac, base_n, rem + tr, tr, rem, round(rate, 5), round((rate - mu) / sd, 2),
-                            round(rem_f / max(1, rem), 4), round(base_f / max(1, base_n), 4), round(zf, 2), round(q, 5)))
+                            round(rem_f / max(1, rem), 4), round(base_f / max(1, base_n), 4), round(zf, 2), round(q, 5),
+                            new_n, in_n, round(new_f / new_n, 4) if new_n else "", round(arate, 5),
+                            round((arate - amu) / asd, 2)))
         if True:   # a booth of the OLDER roll compared with itself: what share of its voters is gone in the next roll
             for ac, part, n, rem in con.execute("""
                 SELECT A.ac, A.part, count(*), count(gone2.epic) FILTER (WHERE NOT gone2.transferred)
@@ -163,18 +233,76 @@ def run(state, tmp, out):
 
     # booth z-scores against the state distribution of booth rates within each step
     import collections
-    by_step = collections.defaultdict(list)
-    for r in booth_rows:
-        by_step[r[0]].append(r[5])
-    booth_out = []
-    for r in booth_rows:
-        xs = by_step[r[0]]
-        mu = sum(xs) / len(xs)
-        sd = math.sqrt(sum((x - mu) ** 2 for x in xs) / max(1, len(xs) - 1)) or 1e-9
-        z = (r[5] - mu) / sd
-        # a flag needs substance, not just a tiny spread: >= 10 removed, >= 5 % and >= 3x the step's mean booth rate
-        # (2026-12-01 test: a booth losing 1 voter scored z 19 on a draft->final step where almost no one is removed)
-        booth_out.append(r + (round(z, 2), z >= 3 and r[4] >= 10 and r[5] >= max(0.05, 3 * mu)))
+
+    def zflag(rows):
+        """rows (step, ac, part, n, count, rate) -> + (z vs the step's booths, flag). A flag needs substance, not just a
+        tiny spread: >= 10 people, >= 5 % and >= 3x the step's mean booth rate (2026-12-01 test: a booth losing 1 voter
+        scored z 19 on a draft->final step where almost no one is removed)."""
+        by_step = collections.defaultdict(list)
+        for r in rows:
+            by_step[r[0]].append(r[5])
+        stats = {}
+        for s, xs in by_step.items():
+            mu = sum(xs) / len(xs)
+            stats[s] = (mu, math.sqrt(sum((x - mu) ** 2 for x in xs) / max(1, len(xs) - 1)) or 1e-9)
+        res = []
+        for r in rows:
+            mu, sd = stats[r[0]]
+            z = (r[5] - mu) / sd
+            res.append(r + (round(z, 2), z >= 3 and r[4] >= 10 and r[5] >= max(0.05, 3 * mu)))
+        return res
+
+    booth_out, add_out = zflag(booth_rows), zflag(add_rows)
+
+    # booth radar, every roll: sex ratio, electors aged 100+ (Poisson against the roll's state rate, BH), under-18s,
+    # houses with more than CONGESTION electors (house_no is noisy: placeholders excluded, [Plausible] until checked)
+    ph = ", ".join(f"'{h}'" for h in PLACEHOLDER_HOUSE)
+    houses = con.execute(f"""
+        SELECT roll, ac, part, house, count(*) AS n, count(DISTINCT rel) AS relation_names FROM v
+        WHERE house IS NOT NULL AND house NOT IN ({ph})
+        GROUP BY roll, ac, part, house HAVING count(*) > {CONGESTION}
+        ORDER BY n DESC""").fetchall()
+    hcount = collections.Counter((r[0], r[1], r[2]) for r in houses)
+    hmax = {}
+    for r in houses:
+        hmax[(r[0], r[1], r[2])] = max(hmax.get((r[0], r[1], r[2]), 0), r[4])
+    booths = con.execute("""
+        SELECT roll, ac, part, count(*), count(*) FILTER (WHERE g = 'F'), count(*) FILTER (WHERE g = 'M'),
+               count(*) FILTER (WHERE age >= 100), count(*) FILTER (WHERE age < 18)
+        FROM v GROUP BY roll, ac, part HAVING count(*) >= ? ORDER BY roll, ac, part""", [MIN_BOOTH]).fetchall()
+    old_rate = collections.defaultdict(lambda: [0, 0])
+    for roll, ac, part, n, f, m, c100, young in booths:
+        old_rate[roll][0] += c100
+        old_rate[roll][1] += n
+    pv = [poisson_sf(c100, n * old_rate[roll][0] / max(1, old_rate[roll][1])) for roll, ac, part, n, f, m, c100, y in booths]
+    qv = bh(pv) if pv else []
+    radar = []
+    for (roll, ac, part, n, f, m, c100, young), q in zip(booths, qv):
+        fpm = round(1000 * f / m) if m else None
+        radar.append((roll, ac, part, n, f, m, fpm, fpm is not None and (fpm < 700 or fpm > 1300), c100, round(q, 6),
+                      c100 >= 5 and q < 0.01, young, hcount.get((roll, ac, part), 0), hmax.get((roll, ac, part), 0)))
+
+    # the same person-like record (name, relation name, gender, age band) under different EPICs in different ACs
+    cross_dups = con.execute("""
+        SELECT roll, count(*) AS groups, sum(n) AS records FROM (
+          SELECT roll, name, rel, g, age // 2 AS ab, count(DISTINCT epic) AS n FROM v
+          WHERE name <> '' AND rel <> '' AND age IS NOT NULL
+          GROUP BY roll, name, rel, g, age // 2 HAVING count(DISTINCT ac) > 1 AND count(DISTINCT epic) > 1)
+        GROUP BY roll ORDER BY roll""").fetchall()
+
+    # OCR quality on real data: the last OCR'd roll against the exact text layer, joined by EPIC inside each AC
+    hint = R.state(state).get("hint_roll")
+    text_roll = R.roll_id(state, hint) if hint else None
+    ocr_vs = []
+    if text_roll and text_roll in rolls and rolls.index(text_roll) > 0:
+        prev = rolls[rolls.index(text_roll) - 1]
+        ocr_vs = con.execute("""
+            SELECT a.ac, count(*), round(avg(CASE WHEN a.name = b.name THEN 1 ELSE 0 END), 4),
+                   round(avg(CASE WHEN abs(a.age - b.age) <= 1 THEN 1 ELSE 0 END), 4),
+                   round(avg(CASE WHEN a.g = b.g THEN 1 ELSE 0 END), 4)
+            FROM v a JOIN v b ON a.epic = b.epic AND a.ac = b.ac
+            WHERE a.roll = ? AND b.roll = ? GROUP BY a.ac ORDER BY a.ac""", [prev, text_roll]).fetchall()
+        ocr_vs = [(prev, text_roll) + tuple(r) for r in ocr_vs]
 
     # possible duplicate voters (different EPIC, same person-like fields), per roll and AC
     dups = con.execute("""
@@ -196,10 +324,19 @@ def run(state, tmp, out):
 
     csv("steps.csv", ["step", "base", "removed_statewide", "transferred", "added", "removal_rate"], step_rows)
     csv("ac_steps.csv", ["step", "ac", "base", "deleted_from_ac", "transferred", "removed_statewide", "removal_rate",
-                         "rate_z", "removed_female_share", "base_female_share", "female_z", "female_q_bh"], ac_rows)
+                         "rate_z", "removed_female_share", "base_female_share", "female_z", "female_q_bh",
+                         "added", "transferred_in", "added_female_share", "added_rate", "added_rate_z"], ac_rows)
     csv("booth_steps.csv", ["step", "ac", "part", "electors", "removed", "rate", "rate_z_state", "flag_z3"], booth_out)
+    csv("booth_additions.csv", ["step", "ac", "part", "electors", "added", "rate", "rate_z_state", "flag"], add_out)
+    csv("booth_radar.csv", ["roll", "ac", "part", "electors", "female", "male", "females_per_1000_males", "sex_flag",
+                            "age_100_plus", "age_100_q_bh", "age_flag", "age_under_18", "houses_over_25",
+                            "largest_house"], radar)
+    csv("congested_houses.csv", ["roll", "ac", "part", "house_no", "electors", "relation_names"], houses)
     csv("dup_candidates.csv", ["roll", "ac", "groups", "records"], dups)
+    csv("dup_cross_ac.csv", ["roll", "groups", "records"], cross_dups)
     csv("dup_epics_cross_ac.csv", ["roll", "epics_in_more_than_one_ac"], cross)
+    csv("ocr_vs_2027.csv", ["ocr_roll", "text_roll", "ac", "matched_epics", "name_exact", "age_within_1",
+                            "gender_match"], ocr_vs)
     import pyarrow as pa
     import pyarrow.parquet as pq
     if removed_parts:
@@ -230,6 +367,38 @@ def run(state, tmp, out):
               f"electors) [Plausible: OCR spelling and namesakes inflate this]"
               for roll, ac, g, n in sorted(dups, key=lambda r: -r[2])[:20]]
     lines += ["", "## EPICs in more than one AC of the same roll", ""] + [f"- {r}: {n:,}" for r, n in cross]
+    fl = sorted((r for r in add_out if r[7]), key=lambda r: -r[6])
+    lines += ["", f"## Booths with mass additions (z >= 3 against the state; {len(fl)} flagged)", "",
+              "New EPICs only (people moving in from another AC are counted separately as transferred_in). New booths "
+              "and boundary changes also add many electors at once.", ""]
+    lines += [f"- {r[0]} AC {r[1]} part {r[2]}: {r[4]} of {r[3]} electors are new ({r[5]:.1%}), z {r[6]} "
+              f"[Confirmed count; cause Unknown]" for r in fl[:30]]
+    sx = [r for r in radar if r[7]]
+    lines += ["", f"## Booths with unusual sex ratios (< 700 or > 1300 women per 1000 men; {len(sx)} of {len(radar)} "
+              f"booth-rolls)", "", "Caveat: cantonments, hostels, barracks and work camps skew a booth legitimately.", ""]
+    lines += [f"- {r[0]} AC {r[1]} part {r[2]}: {r[6]} women per 1000 men ({r[3]} electors) [Confirmed count; cause "
+              f"Unknown]" for r in sorted(sx, key=lambda r: abs((r[6] or 0) - 1000), reverse=True)[:30]]
+    ag = [r for r in radar if r[10]]
+    lines += ["", f"## Clusters of electors aged 100+ (Poisson against the roll's state rate, BH q < 0.01; {len(ag)} "
+              f"booth-rolls)", "", "OCR can misread an age; check the PDF before quoting a booth.", ""]
+    lines += [f"- {r[0]} AC {r[1]} part {r[2]}: {r[8]} aged 100+ of {r[3]}, q {r[9]:.2g} [Plausible until the PDF is "
+              f"checked]" for r in sorted(ag, key=lambda r: r[9])[:30]]
+    lines += ["", f"## Houses with more than 25 electors ({len(houses)} house-rolls)", "",
+              "House numbers are noisy (blank, '0' and similar placeholders excluded). Large families, hostels and "
+              "institutions are legitimate; relation_names counts distinct relatives' names as a rough 'unrelated' signal.",
+              ""]
+    lines += [f"- {r[0]} AC {r[1]} part {r[2]}: {r[4]} electors in one house, {r[5]} distinct relation names "
+              f"[Plausible]" for r in houses[:30]]
+    lines += ["", "## Same person-like record in more than one AC (name, relation name, gender, age band; different EPIC)",
+              ""] + [f"- {r}: {g:,} groups, {n:,} records [Plausible: namesakes and OCR spelling inflate this]"
+                     for r, g, n in cross_dups]
+    if ocr_vs:
+        tot = sum(r[3] for r in ocr_vs)
+        w = lambda i: sum(r[i] * r[3] for r in ocr_vs) / max(1, tot)   # noqa: E731
+        lines += ["", f"## OCR checked against the exact {ocr_vs[0][1]} text layer ({ocr_vs[0][0]}, by EPIC)", "",
+                  f"- {tot:,} EPICs matched in {len(ocr_vs)} ACs: names identical {w(4):.2%}, age within 1 year "
+                  f"{w(5):.2%}, gender {w(6):.2%} [Confirmed; lower bound for OCR accuracy, since real changes between "
+                  f"the rolls also count as mismatches]"]
     lines += ["", "Method and limits: see the header of deep_analysis.py. Removal = EPIC absent from the next roll "
               "state-wide; transferred = present in another AC. Booth numbers only compare inside one year."]
     out["REPORT.md"] = "\n".join(lines).encode()

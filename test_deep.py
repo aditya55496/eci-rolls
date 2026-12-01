@@ -1,0 +1,139 @@
+#!/usr/bin/env python3
+"""Tests for deep_analysis.run on synthetic rolls with planted discrepancies. Run: python3 test_deep.py"""
+import csv
+import gzip
+import io
+import json
+import os
+import tempfile
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+import deep_analysis as D
+
+S = "S28"
+R1, R2 = "S28-2026-SIR-FIR-1", "S28-2027-DR"
+
+
+def person(epic, ac, part, g="M", age=40, house="1", name=None, rel=None):
+    return {"part": str(part), "epic": epic, "name": name or f"N{epic}", "relation_name": rel or f"R{epic}",
+            "age": str(age), "gender": "महिला" if g == "F" else "पुरुष", "house_no": house, "not_voter_box": False}
+
+
+def base_roll():
+    """2 ACs x 10 booths x 60 electors, balanced sexes, house numbers spread."""
+    rows = []
+    for ac in (1, 2):
+        for part in range(1, 11):
+            for i in range(60):
+                rows.append(person(f"E{ac}{part:02d}{i:03d}", ac, part, "F" if i % 2 else "M", 20 + i, str(i)))
+    return rows
+
+
+def write(tmp, roll, rows):
+    for ac in (1, 2):
+        sub = [r for r in rows if r["epic"].startswith(f"E{ac}") or r.get("_ac") == ac]
+        sub = [{k: v for k, v in r.items() if k != "_ac"} for r in sub]
+        p = os.path.join(tmp, S, roll, f"ac_{ac}", "data.parquet")
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        pq.write_table(pa.Table.from_pylist(sub), p)
+
+
+def build(tmp):
+    r1 = base_roll()
+    # sex skew: AC1 booth 2 becomes 54 men + 6 women  -> ~111 women per 1000 men
+    for r in r1:
+        if r["epic"].startswith("E102"):
+            r["gender"] = "महिला" if int(r["epic"][-3:]) < 6 else "पुरुष"
+    # centenarian cluster: AC1 booth 3 has 15 electors aged 101
+    for r in r1:
+        if r["epic"].startswith("E103") and int(r["epic"][-3:]) < 15:
+            r["age"] = "101"
+    # congested house: AC2 booth 1, 30 electors in house "7"
+    for r in r1:
+        if r["epic"].startswith("E201") and int(r["epic"][-3:]) < 30:
+            r["house_no"] = "7"
+    # the same person-like record under two EPICs in two ACs
+    r1.append(dict(person("E1019999", 1, 1, "M", 55, "9", "RAMLAL", "SHYAMLAL")))
+    r1.append(dict(person("E2019999", 2, 1, "M", 55, "9", "RAMLAL", "SHYAMLAL")))
+    write(tmp, R1, r1)
+    # 2027 (text layer): everyone stays, 5 names in AC1 booth 1 read differently, and AC2 booth 2 gets 50 new electors
+    lines = []
+    for r in r1:
+        ac = 1 if r["epic"].startswith("E1") else 2
+        name = r["name"] + ("X" if r["epic"].startswith("E101") and int(r["epic"][-3:]) < 5 else "")
+        lines.append({"state": S, "roll": R2, "ac": str(ac), "part": r["part"], "epic": r["epic"], "name": name,
+                      "relation_name": r["relation_name"], "age": str(int(r["age"]) + 1), "gender": r["gender"],
+                      "house_no": r["house_no"]})
+    for i in range(50):
+        lines.append({"state": S, "roll": R2, "ac": "2", "part": "2", "epic": f"E2NEW{i:03d}", "name": f"NEW{i}",
+                      "relation_name": f"RN{i}", "age": "19", "gender": "महिला" if i % 2 else "पुरुष", "house_no": "5"})
+    for ac in (1, 2):
+        blob = gzip.compress("\n".join(json.dumps(x) for x in lines if x["ac"] == str(ac)).encode())
+        D.text_to_parquet(blob, os.path.join(tmp, S, R2, f"ac_{ac}", "data.parquet"))
+
+
+def read(out, name):
+    return list(csv.DictReader(io.StringIO(out[name].decode())))
+
+
+def main():
+    with tempfile.TemporaryDirectory() as tmp:
+        build(tmp)
+        out = {}
+        n = D.run(S, tmp, out)
+    assert n == 2, n
+    fails = []
+
+    def check(cond, msg):
+        print(("PASS " if cond else "FAIL ") + msg)
+        if not cond:
+            fails.append(msg)
+
+    steps = read(out, "steps.csv")
+    check(any(s["step"] == f"{R1}->{R2}" for s in steps), "2027 text layer joins the step chain (26FIR -> 27DR)")
+    check(any(s["step"] == f"{R1}->{R2}" and int(s["added"]) == 50 for s in steps), "state-wide additions = 50")
+
+    ac = {(r["step"], r["ac"]): r for r in read(out, "ac_steps.csv")}
+    a2 = ac.get((f"{R1}->{R2}", "2"), {})
+    check(a2.get("added") == "50", f"AC2 additions counted per AC (got {a2.get('added')})")
+    check(a2.get("added_female_share") == "0.5", f"female share of additions per AC (got {a2.get('added_female_share')})")
+
+    ba = [r for r in read(out, "booth_additions.csv") if r["flag"] == "True"]
+    check([(r["ac"], r["part"]) for r in ba] == [("2", "2")], f"mass-addition booth flagged, only it (got {ba})")
+
+    radar = {(r["roll"], r["ac"], r["part"]): r for r in read(out, "booth_radar.csv")}
+    b = radar.get((R1, "1", "2"), {})
+    check(b.get("sex_flag") == "True", f"booth sex-ratio skew flagged (got {b.get('females_per_1000_males')})")
+    check(radar.get((R1, "1", "1"), {}).get("sex_flag") == "False", "balanced booth not flagged for sex ratio")
+    c = radar.get((R1, "1", "3"), {})
+    check(c.get("age_100_plus") == "15" and c.get("age_flag") == "True", f"centenarian cluster flagged (got {c})")
+    check(radar.get((R1, "1", "4"), {}).get("age_flag") == "False", "normal booth not flagged for age")
+    check(radar.get((R1, "2", "1"), {}).get("houses_over_25") == "1", "congested booth counts its house")
+
+    houses = read(out, "congested_houses.csv")
+    check(any(h["roll"] == R1 and h["ac"] == "2" and h["part"] == "1" and h["house_no"] == "7" and h["electors"] == "30"
+              for h in houses), f"congested house listed with its size (got {houses[:3]})")
+
+    cross = read(out, "dup_cross_ac.csv")
+    check(any(r["roll"] == R1 and int(r["groups"]) == 1 for r in cross), f"same person under 2 EPICs in 2 ACs (got {cross})")
+
+    ovs = {r["ac"]: r for r in read(out, "ocr_vs_2027.csv")}
+    o1 = ovs.get("1", {})
+    check(o1.get("matched_epics") == "601" and o1.get("name_exact") == str(round(596 / 601, 4)),
+          f"OCR vs 2027 by EPIC: matched and name agreement (got {o1})")
+    check(o1.get("age_within_1") == "1.0", f"OCR vs 2027 age agreement (got {o1.get('age_within_1')})")
+
+    rep = out["REPORT.md"].decode()
+    for h in ("Booths with unusual sex ratios", "Clusters of electors aged 100+", "Houses with more than 25 electors",
+              "Booths with mass additions", "Same person-like record in more than one AC", "OCR checked against"):
+        check(h in rep, f"report section: {h}")
+    check("E2019999" not in rep and "RAMLAL" not in rep, "report carries no EPICs or names")
+
+    print(f"\n{'ALL PASS' if not fails else str(len(fails)) + ' FAILED'}")
+    raise SystemExit(1 if fails else 0)
+
+
+if __name__ == "__main__":
+    main()
