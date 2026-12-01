@@ -69,6 +69,8 @@ def build(tmp):
     for i in range(50):
         lines.append({"state": S, "roll": R2, "ac": "2", "part": "2", "epic": f"E2NEW{i:03d}", "name": f"NEW{i}",
                       "relation_name": f"RN{i}", "age": "19", "gender": "महिला" if i % 2 else "पुरुष", "house_no": "5"})
+    # a booth whose PDF is missing from 2027 (inside its booth-number range): its electors are not "removed"
+    lines = [x for x in lines if not (x["ac"] == "2" and x["part"] == "9")]
     for ac in (1, 2):
         blob = gzip.compress("\n".join(json.dumps(x) for x in lines if x["ac"] == str(ac)).encode())
         D.text_to_parquet(blob, os.path.join(tmp, S, R2, f"ac_{ac}", "data.parquet"))
@@ -98,6 +100,12 @@ def main():
     ac = {(r["step"], r["ac"]): r for r in read(out, "ac_steps.csv")}
     a2 = ac.get((f"{R1}->{R2}", "2"), {})
     check(a2.get("added") == "50", f"AC2 additions counted per AC (got {a2.get('added')})")
+    check(a2.get("removed_statewide") == "0", f"a booth missing from one roll is left out, not removed "
+                                              f"(got {a2.get('removed_statewide')})")
+    gaps = read(out, "excluded_booths.csv")
+    check([(g["step"], g["ac"], g["part"], g["missing_in"]) for g in gaps] == [(f"{R1}->{R2}", "2", "9", R2)],
+          f"left-out booths are listed (got {gaps})")
+    check("left out" in out["REPORT.md"].decode(), "report says which booths were left out")
     check(a2.get("added_female_share") == "0.5", f"female share of additions per AC (got {a2.get('added_female_share')})")
 
     ba = [r for r in read(out, "booth_additions.csv") if r["flag"] == "True"]

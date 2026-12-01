@@ -170,11 +170,27 @@ def run(state, tmp, out):
     acs = sorted(r[0] for r in con.execute("SELECT DISTINCT ac FROM v").fetchall())
     lines = [f"# {state} deep analysis", "", f"ACs with data: {len(acs)}; rolls: {', '.join(rolls)}", ""]
 
-    step_rows, ac_rows, booth_rows, removed_parts, add_rows = [], [], [], [], []
+    step_rows, ac_rows, booth_rows, removed_parts, add_rows, excluded = [], [], [], [], [], []
     for a, b in zip(rolls, rolls[1:]):
         step = f"{a}->{b}"
         con.execute(f"CREATE OR REPLACE TEMP TABLE A AS SELECT * FROM v WHERE roll='{a}'")
         con.execute(f"CREATE OR REPLACE TEMP TABLE B AS SELECT * FROM v WHERE roll='{b}'")
+        # a booth absent from one roll but inside that roll's booth-number range is a missing PDF (ECI never published
+        # it / its server failed), not a mass removal or addition: leave it out of this step on both sides and list it.
+        # Booths above a roll's last number are later booths and stay in (their voters are real additions/transfers).
+        con.execute(f"""CREATE OR REPLACE TEMP TABLE gaps AS
+            WITH pa AS (SELECT DISTINCT ac, part FROM A WHERE part IS NOT NULL),
+                 pb AS (SELECT DISTINCT ac, part FROM B WHERE part IS NOT NULL),
+                 ma AS (SELECT ac, max(part) AS m FROM pa GROUP BY ac),
+                 mb AS (SELECT ac, max(part) AS m FROM pb GROUP BY ac)
+            SELECT pb.ac, pb.part, '{a}' AS missing_in FROM pb JOIN ma USING (ac)
+              WHERE pb.part <= ma.m AND NOT EXISTS (SELECT 1 FROM pa WHERE pa.ac = pb.ac AND pa.part = pb.part)
+            UNION ALL
+            SELECT pa.ac, pa.part, '{b}' FROM pa JOIN mb USING (ac)
+              WHERE pa.part <= mb.m AND NOT EXISTS (SELECT 1 FROM pb WHERE pb.ac = pa.ac AND pb.part = pa.part)""")
+        excluded += [(step,) + tuple(r) for r in con.execute("SELECT ac, part, missing_in FROM gaps ORDER BY ac, part").fetchall()]
+        con.execute("DELETE FROM A WHERE EXISTS (SELECT 1 FROM gaps g WHERE g.ac = A.ac AND g.part = A.part)")
+        con.execute("DELETE FROM B WHERE EXISTS (SELECT 1 FROM gaps g WHERE g.ac = B.ac AND g.part = B.part)")
         # only ACs present in both rolls count, so a partial run does not inflate removals
         con.execute("CREATE OR REPLACE TEMP TABLE both_acs AS SELECT DISTINCT ac FROM A INTERSECT SELECT DISTINCT ac FROM B")
         con.execute("""CREATE OR REPLACE TEMP TABLE gone AS
@@ -345,6 +361,7 @@ def run(state, tmp, out):
     csv("dup_epics_cross_ac.csv", ["roll", "epics_in_more_than_one_ac"], cross)
     csv("ocr_vs_2027.csv", ["ocr_roll", "text_roll", "ac", "matched_epics", "name_exact", "age_within_1",
                             "gender_match"], ocr_vs)
+    csv("excluded_booths.csv", ["step", "ac", "part", "missing_in"], excluded)
     import pyarrow as pa
     import pyarrow.parquet as pq
     if removed_parts:
@@ -355,6 +372,10 @@ def run(state, tmp, out):
     lines += ["## Steps (state-wide, ACs present in both rolls)", "",
               "| step | base | removed | transferred | added | removal rate |", "|---|---|---|---|---|---|"]
     lines += [f"| {s} | {b:,} | {r:,} | {t:,} | {a:,} | {rr:.2%} |" for s, b, r, t, a, rr in step_rows]
+    lines += ["", f"Booths left out of a step because their PDF is missing from one of its two rolls (inside that roll's "
+                  f"booth range): {len(excluded)}. Each would otherwise read as a false mass removal or addition "
+                  f"(excluded_booths.csv)."]
+    lines += [f"- {s} AC {ac} part {p}: missing in {m}" for s, ac, p, m in excluded[:20]]
     lines += ["", "## ACs whose removal rate is far from the others (|z| >= 2)", ""]
     for r in sorted((r for r in ac_rows if abs(r[7]) >= 2), key=lambda r: -abs(r[7]))[:30]:
         lines.append(f"- {r[0]} AC {r[1]}: removed {r[5]:,} of {r[2]:,} ({r[6]:.2%}), z {r[7]} [Confirmed numbers; cause Unknown]")
