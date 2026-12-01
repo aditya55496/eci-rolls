@@ -184,7 +184,8 @@ def spend_now() -> dict:
 # Drive (per-user API quota); fetch_in is not here (Indian IP: the codespace).
 LIGHT_FLEET = {"fetch": (6, 6, 16, 30), "fetch_ar": (8, 3, 6, 30), "text": (4, 6, 4, 30),
                "parquet": (4, 4, 4, 20), "analysis": (2, 10, 2, 15), "archive": (8, 4, 4, 40)}
-TICK_MINUTES = 55         # the scheduler loop; the hourly cron starts the next tick right after
+TICK_MINUTES = 55
+LIGHT_RESERVE_USD = 2.0                              # kept for light fleets (fetch_ar/archive/parquet/analysis) + the tick         # the scheduler loop; the hourly cron starts the next tick right after
 
 
 @app.function(image=light_image, secrets=[SECRET, GDRIVE], timeout=2 * 3600, cpu=2.0, memory=4096)
@@ -246,7 +247,10 @@ def tick(state: str, acs: str, code: str, n: int, hours: float, daily_cap: float
         if plan_only or not code:
             log("OCR not started: " + ("preview only" if plan_only else "no code commit baked in"))
             return
-        ok, why = reserve(worst)
+        # OCR stops LIGHT_RESERVE_USD below the caps: the Drive door, archive and this tick run only on Modal and must
+        # never be starved by OCR (GitHub can OCR for free; nobody else can fetch from Drive). 2026-12-01.
+        with lock:
+            ok, why = _reserve(worst, daily_cap - LIGHT_RESERVE_USD, monthly_cap - LIGHT_RESERVE_USD)
         if not ok:
             log(f"OCR skipped, {why}")
             return

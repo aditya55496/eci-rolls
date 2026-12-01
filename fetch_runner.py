@@ -297,6 +297,24 @@ def get_file(fid):
     return (b, j.get("refId"), "") if is_pdf(b) else (None, None, "not a PDF")
 
 
+def base_roll_end(hub, state, ac, spec):
+    """Last stored part of the same year's main roll for this AC, or None. A supplement only covers booths that existed
+    then; the current part list also has booths made later (AC 5: 2025 rolls end at 203, list at 220; 2026-12-01)."""
+    import registry as R
+    P = R.projects(state)
+    for roll in R.state(state).get("run_rolls", []):
+        s = R.spec(state, roll)
+        if s.get("year") != spec.get("year") or s.get("gen") == "SUPPLEMENTGEN":
+            continue
+        try:
+            pj = json.loads(hubloop.get_object(hub, f"{P[R.fetch_stage(state, roll)]}/parts/{R.roll_id(state, roll)}/{ac}.json", attempts=2))
+        except Exception:
+            continue
+        if pj.get("stored"):
+            return max(map(int, pj["stored"]))
+    return None
+
+
 def do_captcha(hub, state, ac, roll, spec):
     if E is None:
         raise RuntimeError("eci_api is required for the captcha door")
@@ -315,6 +333,17 @@ def do_captcha(hub, state, ac, roll, spec):
     # supplements: 100 parts per captcha (AC 7: 173 PDFs in 2 captchas, 54 s, 2026-12-01); other rolls CHUNK (GE: 60 failed)
     rounds, why, absent, missing = 0, {}, {}, []
     size = SUPP_CHUNK if spec.get("gen") == "SUPPLEMENTGEN" else CHUNK
+    base = size
+    # booths after the roll's last booth were made later: a supplement takes the end from its year's main roll, any roll
+    # with parts already stored from its own last one (2026-12-01: 2024 GE AC 19 lists 234 parts, the 2024 roll ends earlier)
+    end = base_roll_end(hub, state, ac, spec) if spec.get("gen") == "SUPPLEMENTGEN" else (max(stored) if stored else None)
+    if end:
+        later = [n for n in todo if n > end]
+        # one probe checks the assumption: no file just past the main roll's end -> skip the later booths, else fetch all
+        if later and file_ids(hub, spec, state, ac, district, [later[0]]) is None:
+            missing += later
+            todo = [n for n in todo if n <= end]
+            print(f"{roll}/{ac}: parts {later[0]}-{later[-1]} come after the main roll's last booth {end}: skipped", flush=True)
     while todo and rounds < MAX_ROUNDS:
         rounds += 1
         chunk, todo = todo[:size], todo[size:]
@@ -346,6 +375,8 @@ def do_captcha(hub, state, ac, roll, spec):
                 else:
                     got.add(n)
         stored += sorted(got)
+        if got:
+            size = min(base, size * 2)                   # grow back after a missing part forced small batches
         for n in chunk:
             if n in got:
                 why.pop(n, None)

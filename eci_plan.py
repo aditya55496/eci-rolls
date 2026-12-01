@@ -217,7 +217,8 @@ def plan_ocr(hub, code, S, P, acs, a):
         # older rolls: s1d-labs formocr groups '<st>/<group>/<ac>/<part>' (payload v 2, no-hint set); a group waits
         # until every roll of it that was asked for this AC is fetched (draft first: its readings are the final's cache)
         for gid, rids in ocr_rolls_of(code, S, P, ac).items():
-            if gid is None or any(k.startswith(f"{code}/{gid}/{ac}/") for k in have):
+            # --parts re-plans named parts of a group already seeded (a hole filled later: 2024 GE AC 19 part 19, 2026-12-01)
+            if gid is None or (not a.parts and any(k.startswith(f"{code}/{gid}/{ac}/") for k in have)):
                 continue
             sums = {rid: fetched(hub, P, code, roll_name(code, rid), ac, a.include_partial) for rid in rids}
             if not all(sums.values()):

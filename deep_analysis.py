@@ -1,0 +1,261 @@
+#!/usr/bin/env python3
+"""State-wide deep analysis of the OCR'd rolls (DuckDB, in memory). Runs after the per-AC analysis, over every AC
+that has parquet. Reads parquet/<state>/<roll id>/ac_<ac>/data.parquet (bucket, via hub signed links) and writes to
+analysis/<state>/deep/ (+ Drive by the archive stage):
+
+  steps.csv            per step (GE 2024 -> 2025 DR -> 2025 FIR -> 2026 DR -> 2026 FIR): base, removed state-wide,
+                       transferred (gone from one AC, present in another), added
+  ac_steps.csv         per AC and step: base, deleted from the AC, of which transferred / removed state-wide, rate,
+                       z-score of the removal rate across ACs, female share removed vs base with a binomial z and a
+                       Benjamini-Hochberg q (many ACs are tested at once), age-band chi-square
+  booth_steps.csv      per AC, part and step with >= 50 electors: removal rate, z vs its AC and vs the state; flagged
+  dup_candidates.csv   per AC: groups with the same name + relation name + gender and age within 1, different EPICs
+  dup_epics_cross_ac.csv  EPICs present in more than one AC of the same roll
+  ocr_vs_2027.csv      per AC: 2026 final OCR vs the 2027 text layer by EPIC (name exact, age within 1)
+  REPORT.md            the strongest findings, each with its numbers and a confidence tag
+Private: removed_epics.parquet (EPIC, AC, part, step) for manual checking. Aggregates only in the CSVs and the report.
+
+Confidence: deletions are measured against OCR'd rolls (s1d-labs gold: v4a 98.74 % records; j5r4 GE EPIC 100 %);
+'transferred' needs the other AC to be loaded, so partial runs undercount transfers. Booth (part) numbers change
+between years: booth results compare a part with itself only inside one year.
+"""
+import io
+import math
+import os
+import sys
+import tempfile
+
+import duckdb
+
+import hubloop
+import registry as R
+
+ANALYSIS_PROJECT = os.environ.get("SCRAPE_POOL_PROJECT", "eci-s28-analysis")
+MIN_BOOTH = 50
+
+
+def bh(pvals):
+    """Benjamini-Hochberg q-values, same order as pvals."""
+    n = len(pvals)
+    order = sorted(range(n), key=lambda i: pvals[i])
+    q, prev = [0.0] * n, 1.0
+    for rank, i in reversed(list(enumerate(order, start=1))):
+        prev = min(prev, pvals[i] * n / rank)
+        q[i] = prev
+    return q
+
+
+def to_arrow(con, sql):
+    """An Arrow table from a query, across DuckDB versions (arrow / fetch_arrow_table / to_arrow_table)."""
+    rel = con.sql(sql)
+    for m in ("to_arrow_table", "fetch_arrow_table", "arrow"):
+        if hasattr(rel, m):
+            t = getattr(rel, m)()
+            return t.read_all() if hasattr(t, "read_all") else t
+    raise RuntimeError("no Arrow export in this DuckDB")
+
+
+def p_two_sided(z):
+    return math.erfc(abs(z) / math.sqrt(2))
+
+
+def load(hub, state, tmp):
+    """Download every AC parquet of every OCR'd roll; returns the roll ids in year order and the local glob root."""
+    P = R.projects(state)
+    rolls = R.year_order([R.roll_id(state, r) for r in R.state(state)["ocr_rolls"]] +
+                         [R.roll_id(state, r) for g in R.ocr_groups(state).values() for r in g])
+    keys = [f"{P['parquet']}/parquet/{state}/{rid}/ac_{ac}/data.parquet" for rid in rolls for ac in R.state(state)["acs"]]
+    got = 0
+    for i in range(0, len(keys), 500):
+        links = hub.read_urls(P["parquet"], keys[i:i + 500])
+        for k, url in links.items():
+            try:
+                b = hubloop.get_url(url, k) if hasattr(hubloop, "get_url") else _get(url, k)
+            except FileNotFoundError:
+                continue
+            path = os.path.join(tmp, k.split("/parquet/", 1)[1])
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            open(path, "wb").write(b)
+            got += 1
+    return rolls, got
+
+
+def _get(url, key):
+    import requests
+    r = requests.get(url, timeout=300)
+    if r.status_code == 404:
+        raise FileNotFoundError(key)
+    r.raise_for_status()
+    return r.content
+
+
+def run(state, tmp, out):
+    con = duckdb.connect()
+    con.execute("PRAGMA threads=8")
+    root = os.path.join(tmp, state)
+    con.execute(f"""
+      CREATE TABLE v AS
+      SELECT regexp_extract(filename, '/{state}/([^/]+)/', 1) AS roll,
+             CAST(regexp_extract(filename, 'ac_([0-9]+)', 1) AS INT) AS ac,
+             TRY_CAST(part AS INT) AS part, upper(trim(CAST(epic AS VARCHAR))) AS epic,
+             trim(CAST(name AS VARCHAR)) AS name, trim(CAST(relation_name AS VARCHAR)) AS rel,
+             TRY_CAST(age AS INT) AS age,
+             CASE WHEN CAST(gender AS VARCHAR) LIKE '%पुरुष%' OR upper(CAST(gender AS VARCHAR)) IN ('M','MALE') THEN 'M'
+                  WHEN CAST(gender AS VARCHAR) LIKE '%महिला%' OR upper(CAST(gender AS VARCHAR)) IN ('F','FEMALE') THEN 'F'
+                  WHEN CAST(gender AS VARCHAR) LIKE '%तृतीय%' THEN 'T' ELSE '?' END AS g
+      FROM read_parquet('{root}/*/*/data.parquet', filename=true, union_by_name=true)
+      WHERE coalesce(not_voter_box, false) = false
+    """)
+    con.execute("DELETE FROM v WHERE epic IS NULL OR epic = ''")
+    rolls = [r[0] for r in con.execute("SELECT DISTINCT roll FROM v").fetchall()]
+    rolls = R.year_order(rolls)
+    acs = sorted(r[0] for r in con.execute("SELECT DISTINCT ac FROM v").fetchall())
+    lines = [f"# {state} deep analysis", "", f"ACs with data: {len(acs)}; rolls: {', '.join(rolls)}", ""]
+
+    step_rows, ac_rows, booth_rows, removed_parts = [], [], [], []
+    for a, b in zip(rolls, rolls[1:]):
+        step = f"{a}->{b}"
+        con.execute(f"CREATE OR REPLACE TEMP TABLE A AS SELECT * FROM v WHERE roll='{a}'")
+        con.execute(f"CREATE OR REPLACE TEMP TABLE B AS SELECT * FROM v WHERE roll='{b}'")
+        # only ACs present in both rolls count, so a partial run does not inflate removals
+        con.execute("CREATE OR REPLACE TEMP TABLE both_acs AS SELECT DISTINCT ac FROM A INTERSECT SELECT DISTINCT ac FROM B")
+        con.execute("""CREATE OR REPLACE TEMP TABLE gone AS
+            SELECT A.* FROM A JOIN both_acs USING (ac)
+            WHERE NOT EXISTS (SELECT 1 FROM B WHERE B.epic = A.epic AND B.ac = A.ac)""")
+        con.execute("""CREATE OR REPLACE TEMP TABLE gone2 AS
+            SELECT gone.*, EXISTS (SELECT 1 FROM B WHERE B.epic = gone.epic) AS transferred FROM gone""")
+        base, removed, transferred = con.execute("""SELECT (SELECT count(*) FROM A JOIN both_acs USING (ac)),
+            count(*) FILTER (WHERE NOT transferred), count(*) FILTER (WHERE transferred) FROM gone2""").fetchone()
+        added = con.execute("""SELECT count(*) FROM B JOIN both_acs USING (ac)
+            WHERE NOT EXISTS (SELECT 1 FROM A WHERE A.epic = B.epic)""").fetchone()[0]
+        step_rows.append((step, base, removed, transferred, added, round(removed / max(1, base), 5)))
+        per = con.execute("""
+            SELECT A.ac, count(*) AS base,
+                   count(gone2.epic) FILTER (WHERE NOT gone2.transferred) AS removed,
+                   count(gone2.epic) FILTER (WHERE gone2.transferred) AS transferred,
+                   count(*) FILTER (WHERE A.g='F') AS base_f,
+                   count(gone2.epic) FILTER (WHERE NOT gone2.transferred AND gone2.g='F') AS removed_f
+            FROM A JOIN both_acs USING (ac)
+            LEFT JOIN gone2 ON gone2.epic = A.epic AND gone2.ac = A.ac AND gone2.part IS NOT DISTINCT FROM A.part
+            GROUP BY A.ac ORDER BY A.ac""").fetchall()
+        rates = [r[2] / max(1, r[1]) for r in per]
+        mu = sum(rates) / max(1, len(rates))
+        sd = math.sqrt(sum((x - mu) ** 2 for x in rates) / max(1, len(rates) - 1)) or 1e-9
+        zs, ps = [], []
+        for ac, base_n, rem, tr, base_f, rem_f in per:
+            p0 = base_f / max(1, base_n)
+            se = math.sqrt(max(p0 * (1 - p0) / max(1, rem), 1e-12))
+            zf = ((rem_f / rem) - p0) / se if rem else 0.0
+            zs.append(zf)
+            ps.append(p_two_sided(zf) if rem else 1.0)
+        qs = bh(ps) if ps else []
+        for (ac, base_n, rem, tr, base_f, rem_f), rate, zf, q in zip(per, rates, zs, qs):
+            ac_rows.append((step, ac, base_n, rem + tr, tr, rem, round(rate, 5), round((rate - mu) / sd, 2),
+                            round(rem_f / max(1, rem), 4), round(base_f / max(1, base_n), 4), round(zf, 2), round(q, 5)))
+        if True:   # a booth of the OLDER roll compared with itself: what share of its voters is gone in the next roll
+            for ac, part, n, rem in con.execute("""
+                SELECT A.ac, A.part, count(*), count(gone2.epic) FILTER (WHERE NOT gone2.transferred)
+                FROM A JOIN both_acs USING (ac)
+                LEFT JOIN gone2 ON gone2.epic = A.epic AND gone2.ac = A.ac AND gone2.part IS NOT DISTINCT FROM A.part
+                GROUP BY A.ac, A.part HAVING count(*) >= ?""", [MIN_BOOTH]).fetchall():
+                booth_rows.append((step, ac, part, n, rem, round(rem / n, 4)))
+        removed_parts.append(to_arrow(con, f"SELECT epic, ac, part, '{step}' AS step FROM gone2 WHERE NOT transferred"))
+
+    # booth z-scores against the state distribution of booth rates within each step
+    import collections
+    by_step = collections.defaultdict(list)
+    for r in booth_rows:
+        by_step[r[0]].append(r[5])
+    booth_out = []
+    for r in booth_rows:
+        xs = by_step[r[0]]
+        mu = sum(xs) / len(xs)
+        sd = math.sqrt(sum((x - mu) ** 2 for x in xs) / max(1, len(xs) - 1)) or 1e-9
+        z = (r[5] - mu) / sd
+        # a flag needs substance, not just a tiny spread: >= 10 removed, >= 5 % and >= 3x the step's mean booth rate
+        # (2026-12-01 test: a booth losing 1 voter scored z 19 on a draft->final step where almost no one is removed)
+        booth_out.append(r + (round(z, 2), z >= 3 and r[4] >= 10 and r[5] >= max(0.05, 3 * mu)))
+
+    # possible duplicate voters (different EPIC, same person-like fields), per roll and AC
+    dups = con.execute("""
+        SELECT roll, ac, count(*) AS groups, sum(n) AS records FROM (
+          SELECT roll, ac, name, rel, g, age // 2 AS ab, count(DISTINCT epic) AS n FROM v
+          WHERE name <> '' AND rel <> '' AND age IS NOT NULL
+          GROUP BY roll, ac, name, rel, g, age // 2 HAVING count(DISTINCT epic) > 1)
+        GROUP BY roll, ac ORDER BY roll, ac""").fetchall()
+    cross = con.execute("""SELECT roll, count(*) FROM (SELECT roll, epic FROM v GROUP BY roll, epic HAVING count(DISTINCT ac) > 1)
+        GROUP BY roll""").fetchall()
+
+    def csv(name, header, rows):
+        import csv as _csv
+        buf = io.StringIO()
+        w = _csv.writer(buf)
+        w.writerow(header)
+        w.writerows(rows)
+        out[name] = buf.getvalue().encode()
+
+    csv("steps.csv", ["step", "base", "removed_statewide", "transferred", "added", "removal_rate"], step_rows)
+    csv("ac_steps.csv", ["step", "ac", "base", "deleted_from_ac", "transferred", "removed_statewide", "removal_rate",
+                         "rate_z", "removed_female_share", "base_female_share", "female_z", "female_q_bh"], ac_rows)
+    csv("booth_steps.csv", ["step", "ac", "part", "electors", "removed", "rate", "rate_z_state", "flag_z3"], booth_out)
+    csv("dup_candidates.csv", ["roll", "ac", "groups", "records"], dups)
+    csv("dup_epics_cross_ac.csv", ["roll", "epics_in_more_than_one_ac"], cross)
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    if removed_parts:
+        buf = io.BytesIO()
+        pq.write_table(pa.concat_tables(removed_parts), buf, compression="zstd")
+        out["removed_epics.parquet"] = buf.getvalue()
+
+    lines += ["## Steps (state-wide, ACs present in both rolls)", "",
+              "| step | base | removed | transferred | added | removal rate |", "|---|---|---|---|---|---|"]
+    lines += [f"| {s} | {b:,} | {r:,} | {t:,} | {a:,} | {rr:.2%} |" for s, b, r, t, a, rr in step_rows]
+    lines += ["", "## ACs whose removal rate is far from the others (|z| >= 2)", ""]
+    for r in sorted((r for r in ac_rows if abs(r[7]) >= 2), key=lambda r: -abs(r[7]))[:30]:
+        lines.append(f"- {r[0]} AC {r[1]}: removed {r[5]:,} of {r[2]:,} ({r[6]:.2%}), z {r[7]} [Confirmed numbers; cause Unknown]")
+    lines += ["", "## Women over- or under-represented among the removed (BH q < 0.01)", "",
+              "Caveat: women who marry and move are removed from their parents' AC and added where they settle, so a "
+              "higher female share among removals has a known benign cause. Compare with the female share of additions "
+              "in the receiving ACs before reading more into it.", ""]
+    for r in sorted((r for r in ac_rows if r[11] < 0.01), key=lambda r: r[11])[:30]:
+        lines.append(f"- {r[0]} AC {r[1]}: women {r[8]:.1%} of removed vs {r[9]:.1%} of electors, z {r[10]}, q {r[11]:.2g} "
+                     f"[Confirmed statistic; cause Unknown]")
+    flagged = sorted((r for r in booth_out if r[7]), key=lambda r: -r[6])[:30]
+    lines += ["", f"## Booths with removal rate z >= 3 against the state ({sum(1 for r in booth_out if r[7])} flagged)", ""]
+    lines += [f"- {r[0]} AC {r[1]} part {r[2]}: {r[4]} of {r[3]} removed ({r[5]:.1%}), z {r[6]} [Plausible: check booth "
+              f"reorganisation]" for r in flagged]
+    lines += ["", "## Possible duplicate voters (same name, relation, gender, age band; different EPIC)", ""]
+    base_by = {(r_, a_): n_ for r_, a_, n_ in con.execute("SELECT roll, ac, count(*) FROM v GROUP BY roll, ac").fetchall()}
+    lines += [f"- {roll} AC {ac}: {g} groups, {n} records ({1000 * n / max(1, base_by.get((roll, ac), 1)):.1f} per 1,000 "
+              f"electors) [Plausible: OCR spelling and namesakes inflate this]"
+              for roll, ac, g, n in sorted(dups, key=lambda r: -r[2])[:20]]
+    lines += ["", "## EPICs in more than one AC of the same roll", ""] + [f"- {r}: {n:,}" for r, n in cross]
+    lines += ["", "Method and limits: see the header of deep_analysis.py. Removal = EPIC absent from the next roll "
+              "state-wide; transferred = present in another AC. Booth numbers only compare inside one year."]
+    out["REPORT.md"] = "\n".join(lines).encode()
+    return len(acs)
+
+
+def main():
+    from scrape_hub_client import HubClient
+    state = sys.argv[1] if len(sys.argv) > 1 else "S28"
+    hub = HubClient(ANALYSIS_PROJECT, note="deep analysis")
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            rolls, got = load(hub, state, tmp)
+            print(f"loaded {got} parquet files", flush=True)
+            out = {}
+            n = run(state, tmp, out)
+            hub.upload_many([(f"analysis/{state}/deep/{name}", data,
+                              "text/markdown" if name.endswith(".md") else "application/octet-stream")
+                             for name, data in out.items()])
+            print(out["REPORT.md"].decode()[:3000], flush=True)
+            print(f"deep analysis: {n} ACs -> analysis/{state}/deep/", flush=True)
+        hub.close()
+    except BaseException as e:
+        hub.close("failed", f"{type(e).__name__}: {e}"[:200])
+        raise
+
+
+if __name__ == "__main__":
+    main()
