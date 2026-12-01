@@ -54,7 +54,7 @@ STATES = {
 
 PREFIX = "eci"                       # hub project names: eci-<state>-<stage>
 STAGES = ("fetch", "fetch_ar", "fetch_in", "text", "ocr", "parquet", "analysis", "archive")
-WINDOW_ACS = 2                       # ACs in flight (fetched, not yet archived). All 7 rolls of one S28 AC are ~3.1 GB
+WINDOW_ACS = 6                       # ACs in flight; PDFs leave R2 right after their OCR / text (2026-12-01)
                                      # (measured PDF sizes 2026-12-01), so 2 keep the bucket near 6 of its free 10 GB
 ARCHIVE_ROOT = "eci-hub-archive"     # Drive folder (app-only access: the archiver sees only what it wrote)
 

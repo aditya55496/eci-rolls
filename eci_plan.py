@@ -166,7 +166,10 @@ def plan_fetch(code, S, P, acs, rolls, window):
             if "/" in key:
                 rid, ac = key.rsplit("/", 1)
                 have.setdefault(int(ac), set()).add(rid)
-                if st != "failed" or att < MAX_ATTEMPTS:      # a roll that gave up holds no PDFs to wait for
+                small = R.SPECS.get(roll_name(code, rid), {}).get("gen") == "SUPPLEMENTGEN"
+                # a roll that gave up holds no PDFs; supplements are tiny (~15 MB/AC) and paced by India captchas,
+                # so they must not hold a window slot while the big rolls could move (2026-12-01)
+                if (st != "failed" or att < MAX_ATTEMPTS) and not small:
                     live.setdefault(int(ac), set()).add(rid)
         archived = done_keys(P["archive"])
         flying = {ac for ac, rids in live.items() if not all(f"pdf/{rid}/{ac}" in archived for rid in rids)}
