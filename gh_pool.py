@@ -36,10 +36,32 @@ def drain(code, stage, script, procs, ocr_workers):
                ECI_DEADLINE=str(DEADLINE - 300))
     if ocr_workers:
         env["ECI_OCR_WORKERS"] = str(ocr_workers)
-    ps = [subprocess.Popen([sys.executable] + script, env=dict(env, SCRAPE_JOB_INDEX=str(JOB * procs + p),
-                                                              SCRAPE_TOTAL_JOBS=str(JOBS * procs)))
-          for p in range(procs)]
-    return [p.wait() for p in ps]
+    import threading
+    rcs = [0] * procs
+
+    def slot(p):
+        # a task exits on its first empty claim; restart it in its own slot so the job never runs half-empty
+        # (2026-12-01: one OCR copy quit, the job waited ~1 h on the other). 3 quick exits in a row = really empty.
+        quick = 0
+        while time.time() < DEADLINE - 600 and quick < 3:
+            s = time.time()
+            e = dict(env, SCRAPE_JOB_INDEX=str(JOB * procs + p), SCRAPE_TOTAL_JOBS=str(JOBS * procs),
+                     SCRAPE_MAX_HOURS=f"{max(0.1, (DEADLINE - s) / 3600):.3f}")
+            rcs[p] = subprocess.run([sys.executable] + script, env=e).returncode
+            if rcs[p] != 0:
+                break
+            if time.time() - s < 90:
+                quick += 1
+                time.sleep(20)
+            else:
+                quick = 0
+
+    ts = [threading.Thread(target=slot, args=(p,)) for p in range(procs)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    return rcs
 
 
 def main():
