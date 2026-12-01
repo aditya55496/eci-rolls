@@ -117,7 +117,7 @@ RUNNER = {"fetch": "fetch_runner.py", "fetch_ar": "fetch_runner.py", "fetch_in":
 PROCS = {"fetch": 16, "fetch_ar": 6, "fetch_in": 1, "text": 4, "parquet": 4, "analysis": 2, "archive": 4}
 
 
-def drain_light(code, stage, minutes=None, procs=None):
+def drain_light(code, stage, minutes=None, procs=None, slot=0, slots=1):
     """Drain one light stage with `procs` processes. The hub slices each claim by partition_id % procs
     (partition_id = crc32(key) unless seeded) and steals when a slice runs dry, so the processes take disjoint
     items and none idles while work remains. Returns the worst exit code."""
@@ -133,8 +133,9 @@ def drain_light(code, stage, minutes=None, procs=None):
     # SCRAPE_MAX_HOURS. Set all four so every runner drains the same project and stops on time.
     base = dict(os.environ, FETCH_PROJECT=proj, SCRAPE_POOL_PROJECT=proj,
                 SCRAPE_MAX_HOURS=f"{minutes / 60:.4f}", ECI_DEADLINE=str(time.time() + minutes * 60))
+    # slot/slots: this container's share when several containers drain one stage (global slice = slot x procs + p)
     ps = [subprocess.Popen([sys.executable, os.path.join(HERE, RUNNER[stage])], cwd=HERE,
-                           env=dict(base, SCRAPE_JOB_INDEX=str(p), SCRAPE_TOTAL_JOBS=str(procs)))
+                           env=dict(base, SCRAPE_JOB_INDEX=str(slot * procs + p), SCRAPE_TOTAL_JOBS=str(slots * procs)))
           for p in range(procs)]
     return max((p.wait() for p in ps), default=0)
 

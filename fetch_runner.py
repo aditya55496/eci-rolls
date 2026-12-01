@@ -49,7 +49,8 @@ MAX_ABSENT = int(os.environ.get("ECI_MAX_ABSENT", "12"))     # public walk mode:
 EXTRA_PROBE = int(os.environ.get("ECI_EXTRA_PROBE", "3"))    # public list mode: probe past the last listed part
 PART_LIMIT = int(os.environ.get("ECI_PART_LIMIT", "0"))      # tests only: fetch at most this many parts
 CAPTCHA_GAP_S = float(os.environ.get("ECI_CAPTCHA_GAP_S", "40"))
-CHUNK = int(os.environ.get("ECI_GER_CHUNK", "30"))         # 30 measured fine on S28 GE; 60 got "File not found"
+CHUNK = int(os.environ.get("ECI_GER_CHUNK", "30"))
+SUPP_CHUNK = int(os.environ.get("ECI_SUPP_CHUNK", "100"))         # 30 measured fine on S28 GE; 60 got "File not found"
 THREADS = int(os.environ.get("ECI_GER_THREADS", "8"))
 CDN_THREADS = int(os.environ.get("ECI_CDN_THREADS", "8"))   # public path: parallel parts per AC (s1d-labs default 8)
 MAX_ROUNDS = 40                                             # room for halving on top of ~n/CHUNK rounds
@@ -311,7 +312,9 @@ def do_captcha(hub, state, ac, roll, spec):
     todo = [n for n in scope if st.rid(n) not in have]
     district = plist[0]["districtCd"]
     part_re = re.compile(rf"-{re.escape(spec.get('lang', 'HIN'))}-(\d+)-WI\.pdf$")
-    rounds, why, absent, missing, size = 0, {}, {}, [], CHUNK
+    # supplements: 100 parts per captcha (AC 7: 173 PDFs in 2 captchas, 54 s, 2026-12-01); other rolls CHUNK (GE: 60 failed)
+    rounds, why, absent, missing = 0, {}, {}, []
+    size = SUPP_CHUNK if spec.get("gen") == "SUPPLEMENTGEN" else CHUNK
     while todo and rounds < MAX_ROUNDS:
         rounds += 1
         chunk, todo = todo[:size], todo[size:]
