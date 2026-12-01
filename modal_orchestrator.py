@@ -38,6 +38,10 @@ if modal.is_local():                                     # deploy/run time only:
         _bake = {"ECI_CODE_COMMIT": checkout_commit()}
     except SystemExit:
         _bake = {}                                       # dirty checkout -> no commit -> the cron refuses OCR
+    if os.environ.get("ECI_OCR_ONLY") == "1":            # a lent account (2026-12-02): OCR only, no Drive secret
+        _bake["ECI_OCR_ONLY"] = "1"
+OCR_ONLY = os.environ.get("ECI_OCR_ONLY") == "1"
+DRIVE = [] if OCR_ONLY else [GDRIVE]                 # the lent account never holds the Drive token
 
 # Containers import modal_ocr_run (and the light one orchestrate + the runners), so ship them explicitly:
 # Modal 1.x only mounts the entrypoint file itself.
@@ -188,7 +192,7 @@ TICK_MINUTES = 55
 LIGHT_RESERVE_USD = 2.0                              # kept for light fleets (fetch_ar/archive/parquet/analysis) + the tick         # the scheduler loop; the hourly cron starts the next tick right after
 
 
-@app.function(image=light_image, secrets=[SECRET, GDRIVE], timeout=2 * 3600, cpu=2.0, memory=4096)
+@app.function(image=light_image, secrets=[SECRET, *DRIVE], timeout=2 * 3600, cpu=2.0, memory=4096)
 def light_worker(state: str, stage: str, slot: int, slots: int, minutes: float, procs: int) -> float:
     """One container of a light stage's fleet: drain its slice for `minutes`. Returns wall seconds."""
     import orchestrate as O
@@ -197,7 +201,7 @@ def light_worker(state: str, stage: str, slot: int, slots: int, minutes: float, 
     return time.time() - t0
 
 
-@app.function(image=light_image, secrets=[SECRET, GDRIVE, BILLING], timeout=6 * 3600, cpu=2.0, memory=4096,
+@app.function(image=light_image, secrets=[SECRET, *DRIVE, BILLING], timeout=6 * 3600, cpu=2.0, memory=4096,
               max_containers=1)
 def tick(state: str, acs: str, code: str, n: int, hours: float, daily_cap: float, monthly_cap: float,
          plan_only: bool, idle_skip: bool, window: int) -> dict:
@@ -279,12 +283,13 @@ def tick(state: str, acs: str, code: str, n: int, hours: float, daily_cap: float
 
     end = time.time() + TICK_MINUTES * 60
     while True:
-        if window:
+        if window and not OCR_ONLY:
             O.seed_fetch(state, acs or None, None, window)
-        O.advance(state, acs or None)
+        if not OCR_ONLY:                         # planning stays with accounts 1-2
+            O.advance(state, acs or None)
         c = O.counts(state)
         now_open = time.time() < end
-        for st, (maxc, per, procs, minutes) in LIGHT_FLEET.items():
+        for st, (maxc, per, procs, minutes) in ({} if OCR_ONLY else LIGHT_FLEET).items():
             need = math.ceil(c[st].get("pending", 0) / per) + (1 if c[st].get("claimed", 0) and not running(st) else 0)
             have = running(st)
             if now_open and need > 0 and have < maxc and (have == 0 or c[st].get("pending", 0) > have * per):
