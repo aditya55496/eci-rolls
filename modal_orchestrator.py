@@ -194,7 +194,7 @@ def spend_now() -> dict:
 # fleet, so stages overlap as soon as work appears (s1d-labs' always-on pools, on Modal). fetch_ar is gentle on Google
 # Drive (per-user API quota); fetch_in is not here (Indian IP: the codespace).
 LIGHT_FLEET = {"fetch": (6, 6, 16, 30), "fetch_ar": (8, 3, 6, 30), "text": (4, 6, 4, 30),
-               "parquet": (4, 4, 4, 20), "analysis": (2, 10, 2, 15), "archive": (8, 4, 4, 40)}
+               "parquet": (12, 4, 4, 20), "analysis": (6, 10, 2, 15), "archive": (8, 4, 4, 40)}
 TICK_MINUTES = 55
 LIGHT_RESERVE_USD = 2.0                              # kept for light fleets (fetch_ar/archive/parquet/analysis) + the tick         # the scheduler loop; the hourly cron starts the next tick right after
 
