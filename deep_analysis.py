@@ -93,7 +93,7 @@ def _fetch(hub, project, keys, tmp, convert=None):
         links = hub.read_urls(project, keys[i:i + 500])
         for k, url in links.items():
             try:
-                b = hubloop.get_url(url, k) if hasattr(hubloop, "get_url") else _get(url, k)
+                b = _get(url, k)
             except FileNotFoundError:
                 continue
             if convert:
@@ -161,13 +161,24 @@ def poisson_sf(k, lam):
     return max(0.0, 1.0 - cdf)
 
 
-def _get(url, key):
+def _get(url, key, attempts=5, pause=5.0):
+    """GET a signed link with retries: one broken connection among ~500 downloads must not fail a 20-minute state-wide
+    run (2026-12-01 23:30 UTC: ChunkedEncodingError / Broken pipe killed the full S28 run). 404 is final."""
+    import time
     import requests
-    r = requests.get(url, timeout=300)
-    if r.status_code == 404:
-        raise FileNotFoundError(key)
-    r.raise_for_status()
-    return r.content
+    for i in range(attempts):
+        try:
+            r = requests.get(url, timeout=300)
+            if r.status_code == 404:
+                raise FileNotFoundError(key)
+            r.raise_for_status()
+            return r.content
+        except FileNotFoundError:
+            raise
+        except Exception:  # noqa: BLE001  (connection resets, chunked-encoding breaks, 5xx)
+            if i == attempts - 1:
+                raise
+            time.sleep(pause * (i + 1))
 
 
 def run(state, tmp, out):

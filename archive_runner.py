@@ -90,6 +90,22 @@ def copy_and_verify(tmp, dest):
     rclone("check", tmp, dest, "--one-way", "--checksum")      # exit 0 only if every local file is on Drive, same md5
 
 
+PACK = os.environ.get("ECI_ARCHIVE_PACK", "1") == "1"
+
+
+def pack(tmp, key):
+    """Derived outputs -> one uncompressed tar (the files are already gzip/zstd) at <new dir>/packed/<key>.tar. Drive
+    takes only a few new files per second, so an AC's thousands of per-booth outputs crawled at ~0.5 MB/s
+    (2026-12-01 23:45 UTC); one tar per item goes at full speed and is still md5-verified."""
+    import tarfile
+    out = tempfile.mkdtemp(prefix="pack-")
+    os.makedirs(os.path.join(out, "packed"))
+    with tarfile.open(os.path.join(out, "packed", key.replace("/", "_") + ".tar"), "w") as t:
+        for name in sorted(os.listdir(tmp)):
+            t.add(os.path.join(tmp, name), arcname=name)
+    return out
+
+
 def delete_pdfs(hub, keys):
     pdfs = [k for k in keys if k.split("/")[1:2] == ["pdf"]]
     n = 0
@@ -136,11 +152,18 @@ def do_item(hub, item):
     if parts.get("source") == "drive-archive":
         return free_drive_sourced(hub, key, state, pl, parts, keys)
     tmp = tempfile.mkdtemp(prefix="archive-")
+    packed = None
     try:
         nbytes = fetch_all(hub, keys, tmp)
-        copy_and_verify(tmp, dest)
+        if PACK and not key.startswith("pdf/"):
+            packed = pack(tmp, key)
+            copy_and_verify(packed, dest)
+        else:
+            copy_and_verify(tmp, dest)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+        if packed:
+            shutil.rmtree(packed, ignore_errors=True)
     # the record is the proof of a verified copy; it is written (and flushed) before anything is deleted
     hub.record(key, {"state": state, "files": len(keys), "bytes": nbytes, "drive": R.archive_dir(state), "verified": "md5"})
     hub.flush()

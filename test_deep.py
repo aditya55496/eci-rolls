@@ -147,6 +147,29 @@ def main():
     check("of additions" in D.women_line(("S1", 7, 1000, 100, 0, 100, 0.1, 2.0, 0.6, 0.49, 10.8, 0.0,
                                           50, 0, 0.62, 0.05, 1.0)), "women line shows the female share of additions")
 
+    import sys as _sys
+    import types
+    calls = {"n": 0}
+
+    class Resp:
+        status_code, content = 200, b"PARQ"
+
+        def raise_for_status(self):
+            pass
+
+    def flaky(url, timeout=None):
+        calls["n"] += 1
+        if calls["n"] < 3:
+            raise ConnectionError("Broken pipe")
+        return Resp()
+    real = _sys.modules.get("requests")
+    _sys.modules["requests"] = types.SimpleNamespace(get=flaky)
+    try:
+        got = D._get("http://x", "k", pause=0)
+    finally:
+        _sys.modules["requests"] = real
+    check(got == b"PARQ" and calls["n"] == 3, f"a download survives 2 broken connections (calls {calls['n']})")
+
     item = D.deep_archive_item(S, "eci-s28-analysis", ["REPORT.md", "steps.csv"], "70-202612012300")
     check(item == {"key": "out/S28/_deep/70-202612012300", "payload": {"state": S, "keys": [
         "eci-s28-analysis/analysis/S28/deep/REPORT.md", "eci-s28-analysis/analysis/S28/deep/steps.csv"]}},
