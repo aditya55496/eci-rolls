@@ -67,7 +67,7 @@ def p_two_sided(z):
     return math.erfc(abs(z) / math.sqrt(2))
 
 
-TEXT_COLS = ("part", "epic", "name", "relation_name", "relation_label", "age", "gender", "house_no")
+TEXT_COLS = ("part", "section_no", "epic", "name", "relation_name", "relation_label", "age", "gender", "house_no")
 PLACEHOLDER_HOUSE = ("", "0", "00", "000", "-", ".", "nan", "none", "null", "na")
 CONGESTION = 25
 
@@ -203,6 +203,10 @@ def run(state, tmp, out):
     con = duckdb.connect()
     con.execute("PRAGMA threads=8")
     root = os.path.join(tmp, state)
+    have = {d[0] for d in con.execute(f"SELECT * FROM read_parquet('{root}/*/*/data.parquet', union_by_name=true) LIMIT 0").description}
+    parts_ = (["CAST(section_no AS VARCHAR)"] if "section_no" in have else []) + \
+             ([r"regexp_extract(CAST(section AS VARCHAR), '^\s*([0-9]+)', 1)"] if "section" in have else [])
+    sec_expr = "coalesce(" + ", ".join(parts_ + ["''"]) + ")"
     con.execute(f"""
       CREATE TABLE v AS
       SELECT regexp_extract(filename, '/{state}/([^/]+)/', 1) AS roll,
@@ -210,6 +214,9 @@ def run(state, tmp, out):
              TRY_CAST(part AS INT) AS part, upper(trim(CAST(epic AS VARCHAR))) AS epic,
              trim(CAST(name AS VARCHAR)) AS name, trim(CAST(relation_name AS VARCHAR)) AS rel,
              TRY_CAST(age AS INT) AS age, lower(trim(CAST(house_no AS VARCHAR))) AS house,
+             -- a house is (booth, section, house number): small house numbers repeat across a booth's sections
+             -- (2026-12-02, AG1's kin2027 audit: 4 of 5 'namesake' hits were different families in different sections)
+             {sec_expr} AS sec,
              CASE WHEN CAST(relation_label AS VARCHAR) LIKE '%पिता%' THEN 'F'
                   WHEN CAST(relation_label AS VARCHAR) LIKE '%पति%' THEN 'H'
                   WHEN CAST(relation_label AS VARCHAR) LIKE '%माता%' THEN 'M' ELSE 'O' END AS rtype,
@@ -387,7 +394,7 @@ def run(state, tmp, out):
     houses = con.execute(f"""
         SELECT roll, ac, part, house, count(*) AS n, count(DISTINCT rel) AS relation_names FROM v
         WHERE house IS NOT NULL AND house NOT IN ({ph})
-        GROUP BY roll, ac, part, house HAVING count(*) > {CONGESTION}
+        GROUP BY roll, ac, part, sec, house HAVING count(*) > {CONGESTION}
         ORDER BY n DESC""").fetchall()
     hcount = collections.Counter((r[0], r[1], r[2]) for r in houses)
     hmax = {}
@@ -416,8 +423,8 @@ def run(state, tmp, out):
         WITH pairs AS (
           SELECT c.roll, c.ac, c.part, c.epic, p.age AS parent_age, c.age AS child_age,
                  count(*) OVER (PARTITION BY c.roll, c.epic) AS candidates
-          FROM v c JOIN v p ON c.roll = p.roll AND c.ac = p.ac AND c.part IS NOT DISTINCT FROM p.part AND c.house = p.house
-                           AND c.rel = p.name AND p.epic <> c.epic
+          FROM v c JOIN v p ON c.roll = p.roll AND c.ac = p.ac AND c.part IS NOT DISTINCT FROM p.part AND c.sec = p.sec
+                           AND c.house = p.house AND c.rel = p.name AND p.epic <> c.epic
           WHERE c.rtype IN ('F', 'M') AND ((c.rtype = 'F' AND p.g = 'M') OR (c.rtype = 'M' AND p.g = 'F'))
             AND c.house IS NOT NULL AND c.house NOT IN ({ph}) AND c.rel <> '' AND c.age IS NOT NULL AND p.age IS NOT NULL
             AND c.fl NOT LIKE '%age%' AND p.fl NOT LIKE '%age%' AND c.fl NOT LIKE '%name%' AND p.fl NOT LIKE '%name%'
@@ -446,8 +453,8 @@ def run(state, tmp, out):
             SELECT roll, count(*), count(*) FILTER (WHERE pa < ca), count(*) FILTER (WHERE pa - ca < 15)
             FROM pairs WHERE k = 1 GROUP BY roll""").fetchall()
         return {r[0]: r[1:] for r in rows}
-    k_same = kin("c.house = p.house")
-    k_other = kin(f"c.house <> p.house AND p.house IS NOT NULL AND p.house NOT IN ({ph})")
+    k_same = kin("c.sec = p.sec AND c.house = p.house")
+    k_other = kin(f"NOT (c.sec = p.sec AND c.house = p.house) AND p.house IS NOT NULL AND p.house NOT IN ({ph})")
     namesake = []
     for roll in rolls:
         for scope, d in (("same_house", k_same), ("other_house_placebo", k_other)):

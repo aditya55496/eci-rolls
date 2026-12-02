@@ -19,10 +19,10 @@ R1, R2 = "S28-2026-SIR-FIR-1", "S28-2027-DR"
 LABEL = {"F": "पिता का नाम", "H": "पति का नाम", "M": "माता का नाम"}
 
 
-def person(epic, ac, part, g="M", age=40, house="1", name=None, rel=None, rtype=None, flags=""):
+def person(epic, ac, part, g="M", age=40, house="1", name=None, rel=None, rtype=None, flags="", section="1-अ"):
     return {"part": str(part), "epic": epic, "name": name or f"N{epic}", "relation_name": rel or f"R{epic}",
             "relation_label": LABEL.get(rtype, "अन्य"), "age": str(age), "gender": "महिला" if g == "F" else "पुरुष",
-            "house_no": house, "not_voter_box": False, "flags": flags, "code": "", "code_ink": False}
+            "house_no": house, "not_voter_box": False, "flags": flags, "code": "", "code_ink": False, "section": section}
 
 
 def base_roll():
@@ -69,7 +69,10 @@ def build(tmp):
            person("E2069004", 2, 6, "M", 35, "P2", "KIDY", "DADY", "F"),
            person("E2069005", 2, 6, "F", 16, "P3", "WIFEZ", "HUSBZ", "H"),
            # an OCR-uncertain age (flags) that jumps by 30 in 2027: an OCR artefact, must not be flagged
-           person("E2079001", 2, 7, "M", 30, "Q1", "OCRX", "OCRDAD", None, "['age']")]
+           person("E2079001", 2, 7, "M", 30, "Q1", "OCRX", "OCRDAD", None, "['age']"),
+           # same house number "Z9" in two different sections of booth 8: unrelated families, never a parent pair
+           person("E2089001", 2, 8, "M", 30, "Z9", "SECDAD", "SECGRAND", "F", section="1-पूर्व"),
+           person("E2089002", 2, 8, "M", 40, "Z9", "SECKID", "SECDAD", "F", section="2-पश्चिम")]
     # 10 electors in AC1 booth 7 carry ECI's inked deletion code Q (deleted in this roll) and 3 an unclear '#' mark;
     # the Q ones are gone in 2027 and must count as deleted IN R1, not as removed in the next step
     for r in r1:
@@ -276,6 +279,8 @@ def main():
     check(marks.get((R1, "1", "deleted:Q")) == 10 and marks.get((R1, "1", "unclear:#")) == 3
           and marks.get((R1, "1", "deleted:#gone")) == 2,
           f"deletion marks and unclear marks counted per roll and AC (got {marks})")
+    check((R1, "parent_younger_than_child", "2", "8") not in irr,
+          "a house number shared by two sections of a booth is not one household (no parent match across sections)")
     check((f"{R1}->{R2}", "age_change_off_by_5plus", "2", "7") not in irr,
           "an age the OCR itself flagged as uncertain is not counted as an irregularity")
     nb = {(r["roll"], r["scope"]): r for r in read(out, "namesake_baseline.csv")}
