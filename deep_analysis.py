@@ -195,6 +195,7 @@ def run(state, tmp, out):
              CASE WHEN CAST(relation_label AS VARCHAR) LIKE '%पिता%' THEN 'F'
                   WHEN CAST(relation_label AS VARCHAR) LIKE '%पति%' THEN 'H'
                   WHEN CAST(relation_label AS VARCHAR) LIKE '%माता%' THEN 'M' ELSE 'O' END AS rtype,
+             coalesce(CAST(flags AS VARCHAR), '') AS fl,
              CASE WHEN CAST(gender AS VARCHAR) LIKE '%पुरुष%' OR upper(CAST(gender AS VARCHAR)) IN ('M','MALE') THEN 'M'
                   WHEN CAST(gender AS VARCHAR) LIKE '%महिला%' OR upper(CAST(gender AS VARCHAR)) IN ('F','FEMALE') THEN 'F'
                   WHEN CAST(gender AS VARCHAR) LIKE '%तृतीय%' THEN 'T' ELSE '?' END AS g
@@ -256,8 +257,12 @@ def run(state, tmp, out):
             add_rows.append((step, ac, part, n, new_n, round(new_n / n, 4)))
         # the same EPIC in both rolls: an age change far from the years between them, or a gender flip (OCR caveat)
         gap_y = int(b.split("-")[1]) - int(a.split("-")[1])
-        for chk, cond in (("age_change_off_by_5plus", f"abs((B.age - A.age) - {gap_y}) >= 5"),
-                          ("gender_flip", "A.g IN ('M','F') AND B.g IN ('M','F') AND A.g <> B.g")):
+        # a field the OCR itself flagged as uncertain is not evidence (2026-12-02: 279 of 283 'age jumps' in AC 45
+        # part 53 were OCR-flagged 2026 ages, many misread as 36, while 2025 and the exact 2027 text agreed)
+        for chk, cond in (("age_change_off_by_5plus", f"abs((B.age - A.age) - {gap_y}) >= 5 "
+                                                      "AND A.fl NOT LIKE '%age%' AND B.fl NOT LIKE '%age%'"),
+                          ("gender_flip", "A.g IN ('M','F') AND B.g IN ('M','F') AND A.g <> B.g "
+                                          "AND A.fl NOT LIKE '%gender%' AND B.fl NOT LIKE '%gender%'")):
             irr_ex.append(to_arrow(con, f"""SELECT '{step}' AS scope, '{chk}' AS check, B.ac, B.part, B.epic,
                 A.age AS age_before, B.age AS age_after, A.g AS g_before, B.g AS g_after
                 FROM A JOIN B USING (epic) WHERE A.age IS NOT NULL AND B.age IS NOT NULL AND {cond}"""))
@@ -360,14 +365,17 @@ def run(state, tmp, out):
           FROM v c JOIN v p ON c.roll = p.roll AND c.ac = p.ac AND c.part IS NOT DISTINCT FROM p.part AND c.house = p.house
                            AND c.rel = p.name AND p.epic <> c.epic
           WHERE c.rtype IN ('F', 'M') AND ((c.rtype = 'F' AND p.g = 'M') OR (c.rtype = 'M' AND p.g = 'F'))
-            AND c.house IS NOT NULL AND c.house NOT IN ({ph}) AND c.rel <> '' AND c.age IS NOT NULL AND p.age IS NOT NULL)
+            AND c.house IS NOT NULL AND c.house NOT IN ({ph}) AND c.rel <> '' AND c.age IS NOT NULL AND p.age IS NOT NULL
+            AND c.fl NOT LIKE '%age%' AND p.fl NOT LIKE '%age%' AND c.fl NOT LIKE '%name%' AND p.fl NOT LIKE '%name%'
+            AND c.fl NOT LIKE '%relation%')
         SELECT roll AS scope, CASE WHEN parent_age < child_age THEN 'parent_younger_than_child'
                                    ELSE 'parent_under_15_years_older' END AS check,
                ac, part, epic, parent_age AS age_before, child_age AS age_after, NULL AS g_before, NULL AS g_after
         FROM pairs WHERE candidates = 1 AND parent_age - child_age < 15
         UNION ALL
         SELECT roll, 'married_under_18', ac, part, epic, NULL, age, NULL, g FROM v
-        WHERE rtype = 'H' AND g = 'F' AND age IS NOT NULL AND age < 18"""))
+        WHERE rtype = 'H' AND g = 'F' AND age IS NOT NULL AND age < 18
+          AND fl NOT LIKE '%age%' AND fl NOT LIKE '%relation%' AND fl NOT LIKE '%gender%'"""))
     # removed, then back: an EPIC absent from the next roll state-wide but present in a later one (e.g. deleted in the
     # SIR draft, present again in the 2027 SSR). Booths left out for a missing PDF are not counted.
     for i in range(len(rolls) - 2):
@@ -516,8 +524,8 @@ def run(state, tmp, out):
             "gender_flip": "same EPIC, gender changed between the rolls",
             "removed_then_back": "EPIC gone from the next roll state-wide, back in a later roll"}
     lines += ["", "## Irregularities (counts; EPICs only in the private irregular_examples.parquet)", "",
-              "2027 is the exact text layer, so its counts carry no OCR error; counts on OCR'd rolls include misreads "
-              "(names, ages). Parent checks match by name inside one house, so namesakes can create false hits. "
+              "2027 is the exact text layer, so its counts carry no OCR error. On OCR'd rolls, records whose relevant "
+              "field the OCR flagged as uncertain are left out; unflagged misreads can remain. Parent checks match by name inside one house, so namesakes can create false hits. "
               "Check examples against the PDFs before quoting any.", "",
               "| check | roll / step | records | ACs |", "|---|---|---|---|"]
     lines += [f"| {what.get(c, c)} | {sc} | {n:,} | {na} |" for sc, c, n, na in irr_tot]

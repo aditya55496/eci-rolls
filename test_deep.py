@@ -19,10 +19,10 @@ R1, R2 = "S28-2026-SIR-FIR-1", "S28-2027-DR"
 LABEL = {"F": "पिता का नाम", "H": "पति का नाम", "M": "माता का नाम"}
 
 
-def person(epic, ac, part, g="M", age=40, house="1", name=None, rel=None, rtype=None):
+def person(epic, ac, part, g="M", age=40, house="1", name=None, rel=None, rtype=None, flags=""):
     return {"part": str(part), "epic": epic, "name": name or f"N{epic}", "relation_name": rel or f"R{epic}",
             "relation_label": LABEL.get(rtype, "अन्य"), "age": str(age), "gender": "महिला" if g == "F" else "पुरुष",
-            "house_no": house, "not_voter_box": False}
+            "house_no": house, "not_voter_box": False, "flags": flags}
 
 
 def base_roll():
@@ -67,7 +67,9 @@ def build(tmp):
            person("E2069002", 2, 6, "M", 40, "P1", "SONX", "FATHERX", "F"),
            person("E2069003", 2, 6, "M", 65, "P2", "DADY", "GDADY", "F"),
            person("E2069004", 2, 6, "M", 35, "P2", "KIDY", "DADY", "F"),
-           person("E2069005", 2, 6, "F", 16, "P3", "WIFEZ", "HUSBZ", "H")]
+           person("E2069005", 2, 6, "F", 16, "P3", "WIFEZ", "HUSBZ", "H"),
+           # an OCR-uncertain age (flags) that jumps by 30 in 2027: an OCR artefact, must not be flagged
+           person("E2079001", 2, 7, "M", 30, "Q1", "OCRX", "OCRDAD", None, "['age']")]
     write(tmp, R1, r1)
     # 2027 (text layer): everyone stays, 5 names in AC1 booth 1 read differently, and AC2 booth 2 gets 50 new electors
     lines = []
@@ -76,7 +78,7 @@ def build(tmp):
         name = r["name"] + ("X" if r["epic"].startswith("E101") and int(r["epic"][-3:]) < 5 else "")
         lines.append({"state": S, "roll": R2, "ac": str(ac), "part": r["part"], "epic": r["epic"], "name": name,
                       "relation_name": r["relation_name"], "relation_label": r["relation_label"],
-                      "age": str(int(r["age"]) + (21 if r["epic"] == "E2069003" else 1)),
+                      "age": str(int(r["age"]) + (21 if r["epic"] == "E2069003" else 31 if r["epic"] == "E2079001" else 1)),
                       "gender": "महिला" if r["epic"] == "E2069004" else r["gender"], "house_no": r["house_no"]})
     for i in range(50):
         lines.append({"state": S, "roll": R2, "ac": "2", "part": "2", "epic": f"E2NEW{i:03d}", "name": f"NEW{i}",
@@ -206,6 +208,8 @@ def main():
     check(irr.get((R1, "married_under_18", "2", "6")) == 1, "married woman aged 16 flagged")
     check(irr.get((f"{R1}->{R2}", "age_change_off_by_5plus", "2", "6")) == 1, "impossible age jump for one EPIC flagged")
     check(irr.get((f"{R1}->{R2}", "gender_flip", "2", "6")) == 1, "gender flip for one EPIC flagged")
+    check((f"{R1}->{R2}", "age_change_off_by_5plus", "2", "7") not in irr,
+          "an age the OCR itself flagged as uncertain is not counted as an irregularity")
     check("## Irregularities" in rep and "SONX" not in rep and "E2069002" not in rep,
           "report has an irregularities section without names or EPICs")
     check("irregular_examples.parquet" in out, "examples with EPICs kept in a private file for checking against PDFs")
