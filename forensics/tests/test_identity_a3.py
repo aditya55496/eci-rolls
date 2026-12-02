@@ -48,6 +48,8 @@ b = {(r["unit"], r["ac"], r["part"], r["threshold_variant"]): r for r in out.row
 h = b[("booth:house", 1, 3, "primary")]
 check(h["count"] == 4 and h["flag"], f"house variant: 4 same-person pairs flagged (got {h})")
 check(h["expected"] is not None and h["expected"] < 1, "house variant reports the house-shuffle control as expected")
+check(abs(I.a3_house_expectation(4, {"h": 8}, 68) - 4 * 56 / (68 * 67)) < 1e-12,
+      "house control = same-name pairs x sum n_h(n_h-1) / N(N-1) (exact shuffle expectation)")
 bb = b[("booth:booth", 2, 5, "primary")]
 check(bb["count"] == 4 and bb["flag"], f"booth variant: 4 pairs in different houses flagged (got {bb})")
 nv = b.get(("booth:booth", 2, 8, "primary"))
