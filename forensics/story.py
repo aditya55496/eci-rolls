@@ -49,25 +49,22 @@ def steps(con, a, b):
     el = "mark NOT LIKE 'deleted:%'"
     con.execute(f"CREATE OR REPLACE TEMP TABLE A AS SELECT * FROM n WHERE roll = '{a}' AND {el}")
     con.execute(f"CREATE OR REPLACE TEMP TABLE B AS SELECT * FROM n WHERE roll = '{b}' AND {el}")
-    con.execute("""CREATE OR REPLACE TEMP TABLE BE AS SELECT epic, min(ac) AS ac, count(DISTINCT ac) AS nac FROM B
-                   GROUP BY epic""")
-    con.execute("""CREATE OR REPLACE TEMP TABLE AE AS SELECT DISTINCT epic FROM A""")
+    con.execute("CREATE OR REPLACE TEMP TABLE BE AS SELECT DISTINCT epic FROM B")
+    con.execute("CREATE OR REPLACE TEMP TABLE BA AS SELECT DISTINCT epic, ac FROM B")
+    con.execute("CREATE OR REPLACE TEMP TABLE AE AS SELECT DISTINCT epic FROM A")
     con.execute("""CREATE OR REPLACE TEMP TABLE S AS
-        SELECT A.*, CASE WHEN BE.epic IS NULL THEN 'removed'
-                         WHEN NOT EXISTS (SELECT 1 FROM B WHERE B.epic = A.epic AND B.ac = A.ac) THEN 'transferred'
-                         ELSE 'kept' END AS fate
-        FROM A LEFT JOIN BE USING (epic)""")
+        SELECT A.*, CASE WHEN BE.epic IS NULL THEN 'removed' WHEN BA.epic IS NULL THEN 'transferred' ELSE 'kept' END AS fate
+        FROM A LEFT JOIN BE ON BE.epic = A.epic LEFT JOIN BA ON BA.epic = A.epic AND BA.ac = A.ac""")
+    con.execute("CREATE OR REPLACE TEMP TABLE NEWB AS SELECT B.* FROM B ANTI JOIN AE ON AE.epic = B.epic")
     out = {}
-    add = "(SELECT count(*) FROM B WHERE epic NOT IN (SELECT epic FROM AE))"
-    out["state"] = con.execute(f"""SELECT count(*), count(*) FILTER (WHERE fate = 'removed'),
-        count(*) FILTER (WHERE fate = 'transferred'), {add} FROM S""").fetchone()
+    out["state"] = con.execute("""SELECT count(*), count(*) FILTER (WHERE fate = 'removed'),
+        count(*) FILTER (WHERE fate = 'transferred'), (SELECT count(*) FROM NEWB) FROM S""").fetchone()
     for key, by in (("ac", "ac"), ("g", "g"), ("band", BANDS), ("booth", "ac, part")):
         out[key] = con.execute(f"""SELECT {by} AS k, count(*), count(*) FILTER (WHERE fate = 'removed'),
             count(*) FILTER (WHERE fate = 'transferred') FROM S GROUP BY ALL ORDER BY ALL""").fetchall()
-    out["added_ac"] = dict(con.execute("""SELECT ac, count(*) FROM B WHERE epic NOT IN (SELECT epic FROM AE)
-                                          GROUP BY ac""").fetchall())
-    out["added_g"] = dict(con.execute("""SELECT g, count(*) FROM B WHERE epic NOT IN (SELECT epic FROM AE)
-                                         GROUP BY g""").fetchall())
+    out["added_ac"] = dict(con.execute("SELECT ac, count(*) FROM NEWB GROUP BY ac").fetchall())
+    out["added_g"] = dict(con.execute("SELECT g, count(*) FROM NEWB GROUP BY g").fetchall())
+    out["added_band"] = dict(con.execute(f"SELECT {BANDS}, count(*) FROM NEWB GROUP BY 1").fetchall())
     return out
 
 
