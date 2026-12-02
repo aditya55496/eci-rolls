@@ -120,3 +120,16 @@ def flag_family(units, min_count, ratio, baseline=None, adjusted=True):
     q = bh([betabinom_sf(c, n, p0, rho) for c, n in units])
     return [flag(c, n, p0, q=qi, rz=robust_z(r, rates), min_count=min_count, ratio=ratio)
             for (c, n), r, qi in zip(units, rates, q)]
+
+
+def flag_by_group(units, groups, min_count, ratio, adjusted=True):
+    """flag_family run separately inside each group (e.g. the booths of one AC), so a high-rate region does not set
+    the null for a low-rate one (AG2 condition on CC2-M-01). Returns booleans in the input order."""
+    idx = {}
+    for i, g in enumerate(groups):
+        idx.setdefault(g, []).append(i)
+    out = [False] * len(units)
+    for members in idx.values():
+        for i, f in zip(members, flag_family([units[i] for i in members], min_count, ratio, adjusted=adjusted)):
+            out[i] = f
+    return out

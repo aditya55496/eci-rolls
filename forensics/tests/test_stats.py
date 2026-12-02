@@ -72,5 +72,23 @@ check(0.006 <= rho <= 0.012 and abs(p0 - 0.03) < 0.003, f"family_null recovers p
 check(abs(S.betabinom_sf(5, 10, 0.5, 0.0) - 0.623046875) < 1e-12, "betabinom_sf with rho = 0 equals the binomial tail")
 check(S.betabinom_sf(60, 1000, 0.05, 0.01) > S.binom_sf(60, 1000, 0.05), "clustering fattens the tail (beta-binomial p > binomial p)")
 
+
+# AG2's condition on CC2-M-01: a state-wide null mixes high-removal and low-removal ACs. 20 "plains" ACs (rate 30 %)
+# and 20 "hill" ACs (rate 6 %), 100 booths each; one hill booth at 20 % (3.3x its AC, below the plains' rate).
+rnd = random.Random(11)
+units, groups = [], []
+for ac in range(40):
+    rate = 0.30 if ac < 20 else 0.06
+    for b in range(100):
+        r = 0.20 if (ac == 30 and b == 0) else rate
+        units.append((sum(1 for _ in range(500) if rnd.random() < r), 500))
+        groups.append(ac)
+target = 30 * 100
+state = S.flag_family(units, min_count=20, ratio=2)
+within = S.flag_by_group(units, groups, min_count=20, ratio=2)
+check(not state[target], "state-wide null misses a hill outlier hidden by plains booths (the problem AG2 named)")
+check(within[target] and sum(within) <= 3, f"within-AC null catches it with few false flags (flags {sum(within)})")
+check(S.family_null([(1, 10)] * 3 + [(9, 10)])[0] < 0.5, "trim drops the units farthest from the median by absolute distance")
+
 print(f"\n{'ALL PASS' if not fails else str(len(fails)) + ' FAILED'}")
 raise SystemExit(1 if fails else 0)
