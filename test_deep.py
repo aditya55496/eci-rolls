@@ -245,6 +245,11 @@ def main():
           f"deletion marks and unclear marks counted per roll and AC (got {marks})")
     check((f"{R1}->{R2}", "age_change_off_by_5plus", "2", "7") not in irr,
           "an age the OCR itself flagged as uncertain is not counted as an irregularity")
+    nb = {(r["roll"], r["scope"]): r for r in read(out, "namesake_baseline.csv")}
+    o = nb.get((R1, "same_house"), {})
+    check(o.get("pairs") == "2" and o.get("parent_younger") == "1",
+          f"namesake baseline counts same-house parent pairs and hits (got {o})")
+    check((R1, "other_house_placebo") in nb, "namesake baseline has the cross-house placebo row")
     check("## Irregularities" in rep and "SONX" not in rep and "E2069002" not in rep,
           "report has an irregularities section without names or EPICs")
     check("irregular_examples.parquet" in out, "examples with EPICs kept in a private file for checking against PDFs")

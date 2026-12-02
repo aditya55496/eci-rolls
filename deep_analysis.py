@@ -389,6 +389,30 @@ def run(state, tmp, out):
         SELECT roll, 'married_under_18', ac, part, epic, NULL, age, NULL, g FROM v
         WHERE rtype = 'H' AND g = 'F' AND age IS NOT NULL AND age < 18
           AND fl NOT LIKE '%age%' AND fl NOT LIKE '%relation%' AND fl NOT LIKE '%gender%'"""))
+    # namesake baseline for the parent checks: the same matching rule, (a) inside the house, (b) across OTHER houses of
+    # the same booth (a placebo: any "parent" found there is a namesake). If (a) shows "parent younger" far less often
+    # than (b), house matching works and its remaining hits are mostly data errors; if the rates are close, it is noise.
+    def kin(house_cond):
+        rows = con.execute(f"""
+            WITH pairs AS (
+              SELECT c.roll, c.epic, p.age AS pa, c.age AS ca, count(*) OVER (PARTITION BY c.roll, c.epic) AS k
+              FROM v c JOIN v p ON c.roll = p.roll AND c.ac = p.ac AND c.part IS NOT DISTINCT FROM p.part AND {house_cond}
+                               AND c.rel = p.name AND p.epic <> c.epic
+              WHERE c.rtype IN ('F', 'M') AND ((c.rtype = 'F' AND p.g = 'M') OR (c.rtype = 'M' AND p.g = 'F'))
+                AND c.house IS NOT NULL AND c.house NOT IN ({ph}) AND c.rel <> '' AND c.age IS NOT NULL AND p.age IS NOT NULL
+                AND c.fl NOT LIKE '%age%' AND p.fl NOT LIKE '%age%' AND c.fl NOT LIKE '%name%' AND p.fl NOT LIKE '%name%'
+                AND c.fl NOT LIKE '%relation%')
+            SELECT roll, count(*), count(*) FILTER (WHERE pa < ca), count(*) FILTER (WHERE pa - ca < 15)
+            FROM pairs WHERE k = 1 GROUP BY roll""").fetchall()
+        return {r[0]: r[1:] for r in rows}
+    k_same = kin("c.house = p.house")
+    k_other = kin(f"c.house <> p.house AND p.house IS NOT NULL AND p.house NOT IN ({ph})")
+    namesake = []
+    for roll in rolls:
+        for scope, d in (("same_house", k_same), ("other_house_placebo", k_other)):
+            n, y, u = d.get(roll, (0, 0, 0))
+            namesake.append((roll, scope, n, y, u, round(y / n, 4) if n else "", round(u / n, 4) if n else ""))
+
     # removed, then back: an EPIC absent from the next roll state-wide but present in a later one (e.g. deleted in the
     # SIR draft, present again in the 2027 SSR). Booths left out for a missing PDF are not counted.
     for i in range(len(rolls) - 2):
@@ -468,6 +492,8 @@ def run(state, tmp, out):
                             "gender_match"], ocr_vs)
     csv("excluded_booths.csv", ["step", "ac", "part", "missing_in"], excluded)
     csv("marked_in_roll.csv", ["roll", "ac", "mark", "electors"], marked)
+    csv("namesake_baseline.csv", ["roll", "scope", "pairs", "parent_younger", "parent_under_15", "rate_younger",
+                                  "rate_under_15"], namesake)
     csv("irregularities.csv", ["scope", "check", "ac", "part", "count"], irr_rows)
     import pyarrow as pa
     import pyarrow.parquet as pq
@@ -552,6 +578,15 @@ def run(state, tmp, out):
               "Check examples against the PDFs before quoting any.", "",
               "| check | roll / step | records | ACs |", "|---|---|---|---|"]
     lines += [f"| {what.get(c, c)} | {sc} | {n:,} | {na} |" for sc, c, n, na in irr_tot]
+    lines += ["", "Namesake baseline for the parent checks (same rule inside the house vs across other houses of the booth, "
+              "where every match is a namesake):", "",
+              "| roll | same-house pairs | parent younger | rate | placebo pairs | placebo parent younger | placebo rate |",
+              "|---|---|---|---|---|---|---|"]
+    nbd = {(r[0], r[1]): r for r in namesake}
+    for roll in rolls:
+        a_, b_ = nbd.get((roll, "same_house")), nbd.get((roll, "other_house_placebo"))
+        if a_ and b_ and (a_[2] or b_[2]):
+            lines.append(f"| {roll} | {a_[2]:,} | {a_[3]:,} | {a_[5]} | {b_[2]:,} | {b_[3]:,} | {b_[5]} |")
     worst = sorted(irr_rows, key=lambda r: -r[4])[:15]
     lines += ["", "Booths with the most irregular records:", ""]
     lines += [f"- {r[0]} AC {r[2]} part {r[3]}: {r[4]} x {what.get(r[1], r[1])}{near_gap(excluded, r[0], r[2], r[3])}"
