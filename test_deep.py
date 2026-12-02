@@ -75,13 +75,13 @@ def build(tmp):
     for r in r1:
         if r["epic"].startswith("E107") and int(r["epic"][-3:]) < 10:
             r["code"], r["code_ink"] = "Q", True
-        elif r["epic"].startswith("E107") and int(r["epic"][-3:]) < 13:
-            r["code"], r["code_ink"] = "#", True
+        elif r["epic"].startswith("E107") and int(r["epic"][-3:]) < 15:
+            r["code"], r["code_ink"] = "#", True      # 010-012 stay in 2027 (corrections); 013-014 vanish (misread deletions)
     write(tmp, R1, r1)
     # 2027 (text layer): everyone stays, 5 names in AC1 booth 1 read differently, and AC2 booth 2 gets 50 new electors
     lines = []
     for r in r1:
-        if r["code"] == "Q":
+        if r["code"] == "Q" or r["epic"] in ("E107013", "E107014"):
             continue
         ac = 1 if r["epic"].startswith("E1") else 2
         name = r["name"] + ("X" if r["epic"].startswith("E101") and int(r["epic"][-3:]) < 5 else "")
@@ -221,7 +221,7 @@ def main():
 
     ovs = {r["ac"]: r for r in read(out, "ocr_vs_2027.csv")}
     o1 = ovs.get("1", {})
-    check(o1.get("matched_epics") == "591" and o1.get("name_exact") == str(round(586 / 591, 4)),
+    check(o1.get("matched_epics") == "589" and o1.get("name_exact") == str(round(584 / 589, 4)),
           f"OCR vs 2027 by EPIC: matched and name agreement (got {o1})")
     check(o1.get("age_within_1") == "1.0", f"OCR vs 2027 age agreement (got {o1.get('age_within_1')})")
 
@@ -273,7 +273,8 @@ def main():
     check(a1.get("removed_statewide") == "0", f"electors marked deleted (Q) are not 'removed' in the next step "
                                               f"(got {a1.get('removed_statewide')})")
     marks = {(m["roll"], m["ac"], m["mark"]): int(m["electors"]) for m in read(out, "marked_in_roll.csv")}
-    check(marks.get((R1, "1", "deleted:Q")) == 10 and marks.get((R1, "1", "unclear:#")) == 3,
+    check(marks.get((R1, "1", "deleted:Q")) == 10 and marks.get((R1, "1", "unclear:#")) == 3
+          and marks.get((R1, "1", "deleted:#gone")) == 2,
           f"deletion marks and unclear marks counted per roll and AC (got {marks})")
     check((f"{R1}->{R2}", "age_change_off_by_5plus", "2", "7") not in irr,
           "an age the OCR itself flagged as uncertain is not counted as an irregularity")

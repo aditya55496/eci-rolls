@@ -218,13 +218,25 @@ def run(state, tmp, out):
     # 104,708 draft->final deletions into the next step. They are not electors of that roll: count them, then drop them.
     # '#' is an inked mark the OCR could not read as a letter: about a third vanish later, so it is reported, not dropped.
     marked = con.execute("""
-        SELECT roll, ac, CASE WHEN substr(mark, 1, 1) IN ('S', 'E', 'R', 'Q', '5') THEN 'deleted:' || substr(mark, 1, 1)
-                              ELSE 'unclear:' || mark END AS m, count(*)
-        FROM v WHERE ink AND mark <> '' GROUP BY ALL ORDER BY roll, ac, m""").fetchall()
+        SELECT roll, ac, 'deleted:' || substr(mark, 1, 1) AS m, count(*)
+        FROM v WHERE ink AND substr(mark, 1, 1) IN ('S', 'E', 'R', 'Q', '5') GROUP BY ALL ORDER BY roll, ac, m""").fetchall()
     # booths as printed (marked boxes included): a booth whose every elector is stamped deleted is a real mass deletion,
     # not a missing PDF (2026-12-02: AC 22 part 135, all 131 stamped S in the 2025 final, was hidden as 'missing')
     con.execute("CREATE TABLE parts_all AS SELECT DISTINCT roll, ac, part FROM v WHERE part IS NOT NULL")
     con.execute("DELETE FROM v WHERE ink AND substr(mark, 1, 1) IN ('S', 'E', 'R', 'Q', '5')")
+    # '#' marks: ECI's booth summaries show a '#' box is either a correction ('B' on the summary page) or a deletion the OCR
+    # could not read (2026-12-02: ECI_III - ours_III == '#' - B in 10/10 booths; state-wide 22,377 '#' boxes gone from
+    # 2027 vs 22,405 predicted). A '#' box whose EPIC is absent from the NEXT roll state-wide is counted as deleted here.
+    order = R.year_order([r[0] for r in con.execute("SELECT DISTINCT roll FROM v").fetchall()])
+    for i, r_ in enumerate(order[:-1]):
+        nx = order[i + 1]
+        cond = f"roll = '{r_}' AND ink AND mark LIKE '#%' AND epic NOT IN (SELECT epic FROM v WHERE roll = '{nx}')"
+        marked += [(r_, a_, "deleted:#gone", n_) for a_, n_ in
+                   con.execute(f"SELECT ac, count(*) FROM v WHERE {cond} GROUP BY ac ORDER BY ac").fetchall()]
+        con.execute(f"DELETE FROM v WHERE {cond}")
+    marked += con.execute("""SELECT roll, ac, 'unclear:' || mark, count(*) FROM v WHERE ink AND mark <> ''
+                             GROUP BY ALL ORDER BY roll, ac""").fetchall()
+    marked.sort(key=lambda r: (r[0], r[1], r[2]))
     rolls = [r[0] for r in con.execute("SELECT DISTINCT roll FROM v").fetchall()]
     rolls = R.year_order(rolls)
     acs = sorted(r[0] for r in con.execute("SELECT DISTINCT ac FROM v").fetchall())
@@ -558,9 +570,11 @@ def run(state, tmp, out):
     for roll, _ac, m, n in marked:
         mtot[(roll, m.split(":")[0])] = mtot.get((roll, m.split(":")[0]), 0) + n
     lines += ["## Electors marked in the roll itself", "",
-              "Final rolls print the electors deleted since the draft with an inked code in their box (S, E, R, Q). They are "
-              "counted as deleted in that roll and left out of it below; '#' marks the OCR could not read are kept and "
-              "listed (marked_in_roll.csv).", ""]
+              "Final rolls print the electors deleted since the draft with an inked code in their box (S, E, R, Q) and a "
+              "DELETED stamp. They are counted as deleted in that roll and left out of it below. A '#' box is either a "
+              "correction or a deletion the OCR could not read (ECI's booth summaries match this exactly in a 10-booth "
+              "check); a '#' box whose EPIC is gone from the next roll is counted as deleted (#gone), the rest are kept as "
+              "corrections (marked_in_roll.csv).", ""]
     lines += [f"- {r}: {mtot.get((r, 'deleted'), 0):,} marked deleted, {mtot.get((r, 'unclear'), 0):,} unclear marks"
               for r in rolls if mtot.get((r, "deleted")) or mtot.get((r, "unclear"))]
     lines += ["", "## Steps (state-wide, ACs present in both rolls)", "",
