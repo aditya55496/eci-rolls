@@ -55,6 +55,11 @@ for k in range(4):
     rows.append(synth.person(f"AB1234{k}", 1, 9, serial=400 + k))
 rows.append(synth.person("UT/01/001/123456", 1, 10, serial=500))
 
+# 5 duplicated EPICs in AC 1 booth 4 whose EPIC the OCR flagged as uncertain: context only, never a flag (pitfall 5)
+for k in range(5):
+    for s_ in (0, 1):
+        rows.append(synth.person(f"FLG000000{k}", 1, 4, age=30 + k, name=f"FL{k}", rel=f"FR{k}", serial=600 + 2 * k + s_,
+                                 flags=["epic"]))
 with tempfile.TemporaryDirectory() as tmp:
     synth.write_roll(tmp, R, rows)
     con = duckdb.connect()
@@ -70,6 +75,8 @@ check(not any(e["epic"].startswith("QQQ") for e in a1.examples), "control: EPICs
 booth = {(r["ac"], r["part"]): r for r in a1.rows if r["unit"] == "booth"}
 check(booth[(2, 7)]["flag"] and booth[(2, 7)]["count"] == 12, f"booth with 6 duplicated EPICs flagged (got {booth.get((2, 7))})")
 check(not booth[(1, 1)]["flag"], "ordinary booth not flagged")
+check(booth[(1, 4)]["count"] == 0 and booth[(1, 4)]["count_all"] == 10 and not booth[(1, 4)]["flag"],
+      f"OCR-flagged EPIC duplicates are counted in count_all only and never flagged (got {booth.get((1, 4))})")
 check(all(set(I.PUBLIC_COLUMNS) <= set(r) for r in a1.rows), "rows carry every public column (plan P2.4)")
 check(not any("ZZZ" in str(v) or "DUPNAME" in str(v) for r in a1.rows for v in r.values()), "public rows carry no EPIC or name")
 

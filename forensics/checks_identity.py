@@ -10,7 +10,7 @@ from forensics import stats as S
 from forensics.calibrate import sim_sql
 
 PUBLIC_COLUMNS = ("check_id", "scope", "unit", "ac", "part", "n", "count", "rate", "baseline", "expected", "ratio", "p",
-                  "q", "robust_z", "flag", "count_excl_flagged", "confirmed_2027", "threshold_variant")
+                  "q", "robust_z", "flag", "count_all", "confirmed_2027", "threshold_variant")
 CheckOut = namedtuple("CheckOut", "rows examples prefixes", defaults=(None,))
 TEXT_ROLL = "S28-2027-DR"
 NAME_T, REL_T = 0.88, 0.92          # T2b calibration (plan P10 v0.5)
@@ -18,17 +18,18 @@ MIN_BOOTH = 50
 
 
 def row(check_id, scope, unit, ac=None, part=None, n=None, count=0, baseline=None, p=None, q=None, rz=None,
-        flag=False, excl=None, conf=None, variant="primary"):
+        flag=False, count_all=None, conf=None, variant="primary"):
     rate = count / n if n else None
     return {"check_id": check_id, "scope": scope, "unit": unit, "ac": ac, "part": part, "n": n, "count": count,
             "rate": rate, "baseline": baseline, "expected": n * baseline if (n and baseline is not None) else None,
             "ratio": (rate / baseline) if (rate is not None and baseline) else None, "p": p, "q": q, "robust_z": rz,
-            "flag": bool(flag), "count_excl_flagged": excl, "confirmed_2027": conf, "threshold_variant": variant}
+            "flag": bool(flag), "count_all": count_all, "confirmed_2027": conf, "threshold_variant": variant}
 
 
 def booth_rows(con, check_id, roll, counts, min_count, variant="primary", ratio=1.0):
     """Booth units of one roll: Poisson p of each booth's count against the roll's rate, BH q, robust z, plan P2.3 flag.
-    counts: {(ac, part): (count, count_excl_flagged, confirmed_2027)}. Booths under MIN_BOOTH electors are reported
+    counts: {(ac, part): (primary count with OCR-flagged fields excluded, count of all records, confirmed_2027)};
+    the test and the flag use the primary count (plan P0.1 item 4). Booths under MIN_BOOTH electors are reported
     untested."""
     sizes = con.execute(f"""SELECT ac, part, count(*) FROM people WHERE roll = ? AND {P.elector_filter('a')}
                             GROUP BY ac, part ORDER BY ac, part""", [roll]).fetchall()
@@ -41,14 +42,14 @@ def booth_rows(con, check_id, roll, counts, min_count, variant="primary", ratio=
     rates = [counts.get((ac, part), (0,))[0] / n for ac, part, n in tested]
     out = []
     for (ac, part, n), p, q, r in zip(tested, ps, qs, rates):
-        c, ex, cf = counts.get((ac, part), (0, 0, None))
+        c, al, cf = counts.get((ac, part), (0, 0, None))
         rz = S.robust_z(r, rates)
         out.append(row(check_id, roll, "booth", ac, part, n, c, base, p, q, rz,
-                       S.flag(c, n, base, q=q, rz=rz, min_count=min_count, ratio=ratio), ex, cf, variant))
+                       S.flag(c, n, base, q=q, rz=rz, min_count=min_count, ratio=ratio), al, cf, variant))
     for ac, part, n in sizes:
         if n < MIN_BOOTH:
-            c, ex, cf = counts.get((ac, part), (0, 0, None))
-            out.append(row(check_id, roll, "booth_untested", ac, part, n, c, base, excl=ex, conf=cf, variant=variant))
+            c, al, cf = counts.get((ac, part), (0, 0, None))
+            out.append(row(check_id, roll, "booth_untested", ac, part, n, c, base, count_all=al, conf=cf, variant=variant))
     return out
 
 
@@ -78,12 +79,12 @@ def a1_duplicate_epic(con, roll, min_count=3):
                {'r.epic IN (SELECT epic FROM t)' if text else 'NULL'} AS in_text
         FROM r JOIN r f ON f.epic = r.epic AND f.rn = 1""")
     counts = {(ac, part): (c, ex, cf) for ac, part, c, ex, cf in con.execute(f"""
-        SELECT ac, part, count(*), count(*) FILTER (WHERE NOT anyfl),
+        SELECT ac, part, count(*) FILTER (WHERE NOT anyfl), count(*),
                {'count(*) FILTER (WHERE in_text)' if text else 'NULL'} FROM a1 GROUP BY ac, part""").fetchall()}
     rows = booth_rows(con, "A1", roll, counts, min_count)
-    for cls, ident, c, ex in con.execute("""SELECT cls, ident, count(*), count(*) FILTER (WHERE NOT anyfl) FROM a1
+    for cls, ident, c, al in con.execute("""SELECT cls, ident, count(*) FILTER (WHERE NOT anyfl), count(*) FROM a1
                                             WHERE rn > 1 GROUP BY ALL ORDER BY ALL""").fetchall():
-        rows.append(row("A1", roll, f"roll:{cls}:{ident}", count=c, excl=ex))
+        rows.append(row("A1", roll, f"roll:{cls}:{ident}", count=c, count_all=al))
     examples = [{"check_id": "A1", "scope": roll, "roll": roll, "ac": ac, "part": part, "page": page,
                  "serial_no": serial, "epic": epic,
                  "detail": {"class": cls, "identity": ident, "first": [f_ac, f_part, f_serial]}}
@@ -99,8 +100,8 @@ def a2_epic_format(con, roll, prefix_roll=None, min_count=3, rare_below=50):
     el = P.elector_filter("a")
     rows = []
     for variant, cond in (("primary", "epic_class = 'invalid'"), ("legacy_invalid", "epic_class <> 'std'")):
-        counts = {(ac, part): (c, ex, None) for ac, part, c, ex in con.execute(f"""
-            SELECT ac, part, count(*) FILTER (WHERE {cond}), count(*) FILTER (WHERE {cond} AND NOT fl_epic)
+        counts = {(ac, part): (c, al, None) for ac, part, c, al in con.execute(f"""
+            SELECT ac, part, count(*) FILTER (WHERE {cond} AND NOT fl_epic), count(*) FILTER (WHERE {cond})
             FROM people WHERE roll = ? AND {el} GROUP BY ac, part""", [roll]).fetchall()}
         rows += booth_rows(con, "A2", roll, counts, min_count, variant)
     prefixes = [{"prefix": pre, "count": c, "acs": a, "rare": c < rare_below} for pre, c, a in con.execute(f"""
@@ -112,3 +113,80 @@ def a2_epic_format(con, roll, prefix_roll=None, min_count=3, rare_below=50):
                     SELECT ac, part, page, serial, epic, epic_class FROM people
                     WHERE roll = ? AND {el} AND epic_class <> 'std' ORDER BY ac, part, serial""", [roll]).fetchall()]
     return CheckOut(rows, examples, prefixes)
+
+
+# ---------------------------------------------------------------------------------------------------------------- A3
+SHUFFLE_SEEDS = (1, 2, 3, 4, 5)
+CONTROL_FLOOR = 1 / len(SHUFFLE_SEEDS)   # one pair across the 5 shuffles: the control's resolution
+
+
+def _a3_pairs(con, src, tol, house, fuzzy, age_band=None):
+    """Same-person-like pairs inside one booth of `src` (a table shaped like people): different EPICs, same sex,
+    relation name and name (exact, or similarity >= 0.9 when fuzzy), age difference <= tol (or inside age_band for
+    the namesake control), and the same non-placeholder house when `house`. Returns {(ac, part): (primary, all)}."""
+    name = f"{sim_sql('a.name', 'b.name')} >= 0.9" if fuzzy else "a.name = b.name"
+    age = (f"abs(a.age - b.age) BETWEEN {age_band[0]} AND {age_band[1]}" if age_band
+           else f"abs(a.age - b.age) <= {tol}")
+    hs = "AND a.house = b.house AND NOT a.house_placeholder" if house else ""
+    fl = "(a.fl_name OR a.fl_rel OR a.fl_age OR a.fl_gender OR b.fl_name OR b.fl_rel OR b.fl_age OR b.fl_gender)"
+    return {(ac, part): (pr, al) for ac, part, pr, al in con.execute(f"""
+        SELECT a.ac, a.part, count(*) FILTER (WHERE NOT {fl}), count(*)
+        FROM {src} a JOIN {src} b ON a.ac = b.ac AND a.part = b.part AND a.g = b.g AND a.rel = b.rel AND a.epic < b.epic
+        WHERE a.g IN ('M', 'F') AND a.rel <> '' AND a.name <> '' AND a.age IS NOT NULL AND b.age IS NOT NULL
+          AND {name} AND {age} {hs}
+        GROUP BY ALL""").fetchall()}
+
+
+def a3_one_person_many_epics(con, roll, min_pairs=3, ratio=3.0):
+    """A3: one person listed under several EPICs in one roll. Variant (i) house: same house of the same booth;
+    control = the same count after shuffling house keys within each booth (mean of 5 seeds). Variant (ii) booth:
+    anywhere in the booth; control = pairs with the same name/relation whose ages differ by 5-15 years, scaled to the
+    tolerance band (unordered pairs: a +-tol band holds 2*tol+1 signed differences, the 5..15 band 22). A booth is
+    flagged when the primary count (OCR-flagged fields excluded) >= 3 pairs, >= 3x the control, and Poisson q < 0.01."""
+    el = P.elector_filter("a")
+    con.execute(f"CREATE OR REPLACE TEMP TABLE a3e AS SELECT * FROM people WHERE roll = '{roll}' AND {el}")
+    sizes = {(ac, part): n for ac, part, n in con.execute(
+        "SELECT ac, part, count(*) FROM a3e GROUP BY ac, part").fetchall()}
+    rows, examples = [], []
+    for variant, tol, fuzzy in (("primary", 1, False), ("age_pm0", 0, False), ("age_pm2", 2, False),
+                                ("name_sim_0.9", 1, True)):
+        for kind in ("house", "booth"):
+            obs = _a3_pairs(con, "a3e", tol, kind == "house", fuzzy)
+            if kind == "house":
+                ctrl = {}
+                for seed in SHUFFLE_SEEDS:
+                    con.execute(f"""CREATE OR REPLACE TEMP TABLE a3s AS
+                        WITH o AS (SELECT *, row_number() OVER (PARTITION BY ac, part ORDER BY serial, epic) AS i,
+                                          row_number() OVER (PARTITION BY ac, part ORDER BY hash(epic || '{seed}')) AS j
+                                   FROM a3e)
+                        SELECT o.* EXCLUDE (i, j) REPLACE (h.house AS house, h.house_placeholder AS house_placeholder)
+                        FROM o JOIN o h ON h.ac = o.ac AND h.part = o.part AND h.i = o.j""")
+                    for k, (pr, _) in _a3_pairs(con, "a3s", tol, True, fuzzy).items():
+                        ctrl[k] = ctrl.get(k, 0) + pr / len(SHUFFLE_SEEDS)
+            else:
+                band = _a3_pairs(con, "a3e", tol, False, fuzzy, age_band=(5, 15))
+                ctrl = {k: pr * (2 * tol + 1) / 22 for k, (pr, _) in band.items()}
+            tested = [(k, n) for k, n in sorted(sizes.items()) if n >= MIN_BOOTH]
+            ps = [S.poisson_sf(obs.get(k, (0, 0))[0], max(ctrl.get(k, 0.0), CONTROL_FLOOR)) for k, _ in tested]
+            qs = S.bh(ps) if ps else []
+            for (k, n), p, q in zip(tested, ps, qs):
+                c, al = obs.get(k, (0, 0))
+                e = max(ctrl.get(k, 0.0), CONTROL_FLOOR)
+                r = row("A3", roll, f"booth:{kind}", k[0], k[1], n, c, None, p, q, None,
+                        c >= min_pairs and c >= ratio * e and q < 0.01, al, None, variant)
+                r["expected"], r["ratio"] = e, c / e
+                rows.append(r)
+            if variant == "primary":
+                hs = "AND a.house = b.house AND NOT a.house_placeholder" if kind == "house" else ""
+                examples += [{"check_id": "A3", "scope": roll, "roll": roll, "ac": ac, "part": part, "page": page,
+                              "serial_no": serial, "epic": epic,
+                              "detail": {"variant": kind, "pair_epic": e2, "pair_serial": s2}}
+                             for ac, part, page, serial, epic, e2, s2 in con.execute(f"""
+                    SELECT b.ac, b.part, b.page, b.serial, b.epic, a.epic, a.serial
+                    FROM a3e a JOIN a3e b ON a.ac = b.ac AND a.part = b.part AND a.g = b.g AND a.rel = b.rel
+                      AND a.epic < b.epic AND a.name = b.name
+                    WHERE a.g IN ('M', 'F') AND a.rel <> '' AND a.name <> '' AND abs(a.age - b.age) <= 1
+                      AND NOT (a.fl_name OR a.fl_rel OR a.fl_age OR a.fl_gender OR b.fl_name OR b.fl_rel OR b.fl_age
+                               OR b.fl_gender) {hs}
+                    ORDER BY 1, 2, 4""").fetchall()]
+    return CheckOut(rows, examples)
