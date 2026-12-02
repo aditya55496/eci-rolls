@@ -14,6 +14,7 @@ PUBLIC_COLUMNS = ("check_id", "scope", "unit", "ac", "part", "n", "count", "rate
 CheckOut = namedtuple("CheckOut", "rows examples prefixes", defaults=(None,))
 TEXT_ROLL = "S28-2027-DR"
 NAME_T, REL_T = 0.88, 0.92          # T2b calibration (plan P10 v0.5)
+DIFF_T = 0.5                        # 'different person' below this (A4's rule; AG2 on T2b, plan P10 v0.5.3)
 MIN_BOOTH = 50
 
 
@@ -59,8 +60,9 @@ def _has_text(con, roll):
 
 def a1_duplicate_epic(con, roll, min_count=3):
     """A1: an EPIC with more than one elector record in one roll; each extra record is classed by where it sits
-    relative to the first (same booth & serial / same booth / same AC / other AC) and whether it is the same person
-    (calibrated name/relation similarity, same sex, age within 1) or a collision of two people."""
+    relative to the first (same booth & serial / same booth / same AC / other AC) and by identity: same person
+    (calibrated name/relation similarity, same sex, age within 1), collision of two people (name AND relation
+    similarity < 0.5, or the sex differs: A4's rule), or uncertain (between the two; never a finding)."""
     el = P.elector_filter("a")
     text = _has_text(con, roll)
     con.execute(f"""CREATE OR REPLACE TEMP TABLE a1 AS
@@ -75,7 +77,10 @@ def a1_duplicate_epic(con, roll, min_count=3):
                     WHEN r.ac = f.ac AND r.part = f.part THEN 'same_booth'
                     WHEN r.ac = f.ac THEN 'same_ac_other_booth' ELSE 'other_ac' END AS cls,
                CASE WHEN {sim_sql('r.name', 'f.name')} >= {NAME_T} AND {sim_sql('r.rel', 'f.rel')} >= {REL_T}
-                         AND r.g = f.g AND abs(r.age - f.age) <= 1 THEN 'same_person' ELSE 'collision' END AS ident,
+                         AND r.g = f.g AND abs(r.age - f.age) <= 1 THEN 'same_person'
+                    WHEN ({sim_sql('r.name', 'f.name')} < {DIFF_T} AND {sim_sql('r.rel', 'f.rel')} < {DIFF_T})
+                         OR (r.g IN ('M', 'F') AND f.g IN ('M', 'F') AND r.g <> f.g) THEN 'collision'
+                    ELSE 'uncertain' END AS ident,
                {'r.epic IN (SELECT epic FROM t)' if text else 'NULL'} AS in_text
         FROM r JOIN r f ON f.epic = r.epic AND f.rn = 1""")
     counts = {(ac, part): (c, ex, cf) for ac, part, c, ex, cf in con.execute(f"""

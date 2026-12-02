@@ -60,6 +60,10 @@ for k in range(5):
     for s_ in (0, 1):
         rows.append(synth.person(f"FLG000000{k}", 1, 4, age=30 + k, name=f"FL{k}", rel=f"FR{k}", serial=600 + 2 * k + s_,
                                  flags=["epic"]))
+# AG2 on T2b: an OCR-noisy duplicate of the SAME person (one letter off in an 8-letter name, sim 0.875 < 0.88) must not
+# be called a collision of two people; it is 'uncertain'
+rows.append(synth.person("ZZZ0000004", 1, 2, age=45, name="ABCDEFGH", rel="RELATIVE", serial=700))
+rows.append(synth.person("ZZZ0000004", 2, 2, age=45, name="ABCDEFGX", rel="RELATIVE", serial=700))
 with tempfile.TemporaryDirectory() as tmp:
     synth.write_roll(tmp, R, rows)
     con = duckdb.connect()
@@ -71,6 +75,7 @@ cls = {(e["epic"], e["detail"]["class"], e["detail"]["identity"]) for e in a1.ex
 check(("ZZZ0000001", "other_ac", "same_person") in cls, "same person on one EPIC in two ACs: class other_ac, same_person")
 check(("ZZZ0000002", "same_booth_same_serial", "same_person") in cls, "pipeline double read classed same_booth_same_serial")
 check(("ZZZ0000003", "same_booth", "collision") in cls, "two different people on one EPIC classed collision")
+check(("ZZZ0000004", "other_ac", "uncertain") in cls, "an OCR-noisy same-person duplicate is uncertain, not a collision (AG2)")
 check(not any(e["epic"].startswith("QQQ") for e in a1.examples), "control: EPICs one character apart are not duplicates")
 booth = {(r["ac"], r["part"]): r for r in a1.rows if r["unit"] == "booth"}
 check(booth[(2, 7)]["flag"] and booth[(2, 7)]["count"] == 12, f"booth with 6 duplicated EPICs flagged (got {booth.get((2, 7))})")
