@@ -196,6 +196,7 @@ def run(state, tmp, out):
                   WHEN CAST(relation_label AS VARCHAR) LIKE '%पति%' THEN 'H'
                   WHEN CAST(relation_label AS VARCHAR) LIKE '%माता%' THEN 'M' ELSE 'O' END AS rtype,
              coalesce(CAST(flags AS VARCHAR), '') AS fl,
+             coalesce(CAST(code AS VARCHAR), '') AS mark, coalesce(TRY_CAST(code_ink AS BOOLEAN), false) AS ink,
              CASE WHEN CAST(gender AS VARCHAR) LIKE '%पुरुष%' OR upper(CAST(gender AS VARCHAR)) IN ('M','MALE') THEN 'M'
                   WHEN CAST(gender AS VARCHAR) LIKE '%महिला%' OR upper(CAST(gender AS VARCHAR)) IN ('F','FEMALE') THEN 'F'
                   WHEN CAST(gender AS VARCHAR) LIKE '%तृतीय%' THEN 'T' ELSE '?' END AS g
@@ -203,6 +204,15 @@ def run(state, tmp, out):
       WHERE coalesce(TRY_CAST(not_voter_box AS BOOLEAN), false) = false
     """)
     con.execute("DELETE FROM v WHERE epic IS NULL OR epic = ''")
+    # ECI stamps a code in coloured ink in the box of an elector deleted in that roll (S shifted, E expired, R repeated,
+    # Q, and '5' = an S misread). 2026-12-02: the 2026 SIR final carried 82,303 such boxes; ignoring them put ECI's
+    # 104,708 draft->final deletions into the next step. They are not electors of that roll: count them, then drop them.
+    # '#' is an inked mark the OCR could not read as a letter: about a third vanish later, so it is reported, not dropped.
+    marked = con.execute("""
+        SELECT roll, ac, CASE WHEN substr(mark, 1, 1) IN ('S', 'E', 'R', 'Q', '5') THEN 'deleted:' || substr(mark, 1, 1)
+                              ELSE 'unclear:' || mark END AS m, count(*)
+        FROM v WHERE ink AND mark <> '' GROUP BY ALL ORDER BY roll, ac, m""").fetchall()
+    con.execute("DELETE FROM v WHERE ink AND substr(mark, 1, 1) IN ('S', 'E', 'R', 'Q', '5')")
     rolls = [r[0] for r in con.execute("SELECT DISTINCT roll FROM v").fetchall()]
     rolls = R.year_order(rolls)
     acs = sorted(r[0] for r in con.execute("SELECT DISTINCT ac FROM v").fetchall())
@@ -454,6 +464,7 @@ def run(state, tmp, out):
     csv("ocr_vs_2027.csv", ["ocr_roll", "text_roll", "ac", "matched_epics", "name_exact", "age_within_1",
                             "gender_match"], ocr_vs)
     csv("excluded_booths.csv", ["step", "ac", "part", "missing_in"], excluded)
+    csv("marked_in_roll.csv", ["roll", "ac", "mark", "electors"], marked)
     csv("irregularities.csv", ["scope", "check", "ac", "part", "count"], irr_rows)
     import pyarrow as pa
     import pyarrow.parquet as pq
@@ -466,7 +477,16 @@ def run(state, tmp, out):
         pq.write_table(pa.concat_tables(removed_parts), buf, compression="zstd")
         out["removed_epics.parquet"] = buf.getvalue()
 
-    lines += ["## Steps (state-wide, ACs present in both rolls)", "",
+    mtot = {}
+    for roll, _ac, m, n in marked:
+        mtot[(roll, m.split(":")[0])] = mtot.get((roll, m.split(":")[0]), 0) + n
+    lines += ["## Electors marked in the roll itself", "",
+              "Final rolls print the electors deleted since the draft with an inked code in their box (S, E, R, Q). They are "
+              "counted as deleted in that roll and left out of it below; '#' marks the OCR could not read are kept and "
+              "listed (marked_in_roll.csv).", ""]
+    lines += [f"- {r}: {mtot.get((r, 'deleted'), 0):,} marked deleted, {mtot.get((r, 'unclear'), 0):,} unclear marks"
+              for r in rolls if mtot.get((r, "deleted")) or mtot.get((r, "unclear"))]
+    lines += ["", "## Steps (state-wide, ACs present in both rolls)", "",
               "| step | base | removed | transferred | added | removal rate |", "|---|---|---|---|---|---|"]
     lines += [f"| {s} | {b:,} | {r:,} | {t:,} | {a:,} | {rr:.2%} |" for s, b, r, t, a, rr in step_rows]
     lines += ["", f"Booths left out of a step because their PDF is missing from one of its two rolls (inside that roll's "

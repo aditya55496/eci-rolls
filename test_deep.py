@@ -22,7 +22,7 @@ LABEL = {"F": "पिता का नाम", "H": "पति का नाम"
 def person(epic, ac, part, g="M", age=40, house="1", name=None, rel=None, rtype=None, flags=""):
     return {"part": str(part), "epic": epic, "name": name or f"N{epic}", "relation_name": rel or f"R{epic}",
             "relation_label": LABEL.get(rtype, "अन्य"), "age": str(age), "gender": "महिला" if g == "F" else "पुरुष",
-            "house_no": house, "not_voter_box": False, "flags": flags}
+            "house_no": house, "not_voter_box": False, "flags": flags, "code": "", "code_ink": False}
 
 
 def base_roll():
@@ -70,10 +70,19 @@ def build(tmp):
            person("E2069005", 2, 6, "F", 16, "P3", "WIFEZ", "HUSBZ", "H"),
            # an OCR-uncertain age (flags) that jumps by 30 in 2027: an OCR artefact, must not be flagged
            person("E2079001", 2, 7, "M", 30, "Q1", "OCRX", "OCRDAD", None, "['age']")]
+    # 10 electors in AC1 booth 7 carry ECI's inked deletion code Q (deleted in this roll) and 3 an unclear '#' mark;
+    # the Q ones are gone in 2027 and must count as deleted IN R1, not as removed in the next step
+    for r in r1:
+        if r["epic"].startswith("E107") and int(r["epic"][-3:]) < 10:
+            r["code"], r["code_ink"] = "Q", True
+        elif r["epic"].startswith("E107") and int(r["epic"][-3:]) < 13:
+            r["code"], r["code_ink"] = "#", True
     write(tmp, R1, r1)
     # 2027 (text layer): everyone stays, 5 names in AC1 booth 1 read differently, and AC2 booth 2 gets 50 new electors
     lines = []
     for r in r1:
+        if r["code"] == "Q":
+            continue
         ac = 1 if r["epic"].startswith("E1") else 2
         name = r["name"] + ("X" if r["epic"].startswith("E101") and int(r["epic"][-3:]) < 5 else "")
         lines.append({"state": S, "roll": R2, "ac": str(ac), "part": r["part"], "epic": r["epic"], "name": name,
@@ -160,7 +169,7 @@ def main():
 
     ovs = {r["ac"]: r for r in read(out, "ocr_vs_2027.csv")}
     o1 = ovs.get("1", {})
-    check(o1.get("matched_epics") == "601" and o1.get("name_exact") == str(round(596 / 601, 4)),
+    check(o1.get("matched_epics") == "591" and o1.get("name_exact") == str(round(586 / 591, 4)),
           f"OCR vs 2027 by EPIC: matched and name agreement (got {o1})")
     check(o1.get("age_within_1") == "1.0", f"OCR vs 2027 age agreement (got {o1.get('age_within_1')})")
 
@@ -208,6 +217,12 @@ def main():
     check(irr.get((R1, "married_under_18", "2", "6")) == 1, "married woman aged 16 flagged")
     check(irr.get((f"{R1}->{R2}", "age_change_off_by_5plus", "2", "6")) == 1, "impossible age jump for one EPIC flagged")
     check(irr.get((f"{R1}->{R2}", "gender_flip", "2", "6")) == 1, "gender flip for one EPIC flagged")
+    a1 = ac.get((f"{R1}->{R2}", "1"), {})
+    check(a1.get("removed_statewide") == "0", f"electors marked deleted (Q) are not 'removed' in the next step "
+                                              f"(got {a1.get('removed_statewide')})")
+    marks = {(m["roll"], m["ac"], m["mark"]): int(m["electors"]) for m in read(out, "marked_in_roll.csv")}
+    check(marks.get((R1, "1", "deleted:Q")) == 10 and marks.get((R1, "1", "unclear:#")) == 3,
+          f"deletion marks and unclear marks counted per roll and AC (got {marks})")
     check((f"{R1}->{R2}", "age_change_off_by_5plus", "2", "7") not in irr,
           "an age the OCR itself flagged as uncertain is not counted as an irregularity")
     check("## Irregularities" in rep and "SONX" not in rep and "E2069002" not in rep,
