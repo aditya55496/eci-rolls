@@ -212,6 +212,9 @@ def run(state, tmp, out):
         SELECT roll, ac, CASE WHEN substr(mark, 1, 1) IN ('S', 'E', 'R', 'Q', '5') THEN 'deleted:' || substr(mark, 1, 1)
                               ELSE 'unclear:' || mark END AS m, count(*)
         FROM v WHERE ink AND mark <> '' GROUP BY ALL ORDER BY roll, ac, m""").fetchall()
+    # booths as printed (marked boxes included): a booth whose every elector is stamped deleted is a real mass deletion,
+    # not a missing PDF (2026-12-02: AC 22 part 135, all 131 stamped S in the 2025 final, was hidden as 'missing')
+    con.execute("CREATE TABLE parts_all AS SELECT DISTINCT roll, ac, part FROM v WHERE part IS NOT NULL")
     con.execute("DELETE FROM v WHERE ink AND substr(mark, 1, 1) IN ('S', 'E', 'R', 'Q', '5')")
     rolls = [r[0] for r in con.execute("SELECT DISTINCT roll FROM v").fetchall()]
     rolls = R.year_order(rolls)
@@ -227,8 +230,8 @@ def run(state, tmp, out):
         # it / its server failed), not a mass removal or addition: leave it out of this step on both sides and list it.
         # Booths above a roll's last number are later booths and stay in (their voters are real additions/transfers).
         con.execute(f"""CREATE OR REPLACE TEMP TABLE gaps AS
-            WITH pa AS (SELECT DISTINCT ac, part FROM A WHERE part IS NOT NULL),
-                 pb AS (SELECT DISTINCT ac, part FROM B WHERE part IS NOT NULL),
+            WITH pa AS (SELECT ac, part FROM parts_all WHERE roll = '{a}'),
+                 pb AS (SELECT ac, part FROM parts_all WHERE roll = '{b}'),
                  ma AS (SELECT ac, max(part) AS m FROM pa GROUP BY ac),
                  mb AS (SELECT ac, max(part) AS m FROM pb GROUP BY ac)
             SELECT pb.ac, pb.part, '{a}' AS missing_in FROM pb JOIN ma USING (ac)

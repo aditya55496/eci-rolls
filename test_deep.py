@@ -116,6 +116,26 @@ def resurrection_test():
                      "count": "1"}]
 
 
+def whole_booth_marked_test():
+    """A booth whose every elector is stamped deleted in the final roll is a real mass deletion, not a missing PDF."""
+    with tempfile.TemporaryDirectory() as tmp:
+        for roll in ("S28-2025-DR", "S28-2025-FIR"):
+            rows = []
+            for part in (1, 2, 3):
+                for j in range(60):
+                    r = person(f"E10{part}{j:03d}", 1, part, "F" if j % 2 else "M", 30 + j, str(j))
+                    if roll == "S28-2025-FIR" and part == 2:
+                        r["code"], r["code_ink"] = "S", True
+                    rows.append(r)
+            p = os.path.join(tmp, S, roll, "ac_1", "data.parquet")
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            pq.write_table(pa.Table.from_pylist(rows), p)
+        out = {}
+        D.run(S, tmp, out)
+    steps = read(out, "steps.csv")
+    return read(out, "excluded_booths.csv") == [] and steps[0]["removed_statewide"] == "60"
+
+
 def read(out, name):
     return list(csv.DictReader(io.StringIO(out[name].decode())))
 
@@ -229,6 +249,7 @@ def main():
           "report has an irregularities section without names or EPICs")
     check("irregular_examples.parquet" in out, "examples with EPICs kept in a private file for checking against PDFs")
     check(resurrection_test(), "an EPIC removed in one roll and back in a later one is flagged")
+    check(whole_booth_marked_test(), "a whole booth stamped deleted counts as 60 removals, not as a missing PDF")
 
     item = D.deep_archive_item(S, "eci-s28-analysis", ["REPORT.md", "steps.csv"], "70-202612012300")
     check(item == {"key": "out/S28/_deep/70-202612012300", "payload": {"state": S, "keys": [
