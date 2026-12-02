@@ -18,12 +18,20 @@ DIFF_T = 0.5                        # 'different person' below this (A4's rule; 
 MIN_BOOTH = 50
 
 
+def _ratio(rate, baseline):
+    if rate is None or baseline is None:
+        return None
+    if baseline == 0:
+        return float("inf") if rate > 0 else None
+    return rate / baseline
+
+
 def row(check_id, scope, unit, ac=None, part=None, n=None, count=0, baseline=None, p=None, q=None, rz=None,
         flag=False, count_all=None, conf=None, variant="primary"):
     rate = count / n if n else None
     return {"check_id": check_id, "scope": scope, "unit": unit, "ac": ac, "part": part, "n": n, "count": count,
             "rate": rate, "baseline": baseline, "expected": n * baseline if (n and baseline is not None) else None,
-            "ratio": (rate / baseline) if (rate is not None and baseline) else None, "p": p, "q": q, "robust_z": rz,
+            "ratio": _ratio(rate, baseline), "p": p, "q": q, "robust_z": rz,
             "flag": bool(flag), "count_all": count_all, "confirmed_2027": conf, "threshold_variant": variant}
 
 

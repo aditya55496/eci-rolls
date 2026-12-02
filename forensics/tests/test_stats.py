@@ -90,5 +90,11 @@ check(not state[target], "state-wide null misses a hill outlier hidden by plains
 check(within[target] and sum(within) <= 3, f"within-AC null catches it with few false flags (flags {sum(within)})")
 check(S.family_null([(1, 10)] * 3 + [(9, 10)])[0] < 0.5, "trim drops the units farthest from the median by absolute distance")
 
+ft = S.family_test(sim(7, planted=10))
+check(len(ft.rows) == 2000 and ft.p0 > 0 and all(len(r) == 4 for r in ft.rows),
+      "family_test returns the null it used and (p, q, robust z, flag) per unit")
+check([r[3] for r in ft.rows] == S.flag_family(sim(7, planted=10), min_count=20, ratio=2),
+      "flag_family is family_test's flags")
+
 print(f"\n{'ALL PASS' if not fails else str(len(fails)) + ' FAILED'}")
 raise SystemExit(1 if fails else 0)

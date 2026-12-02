@@ -108,18 +108,31 @@ def family_null(units, trim=TRIM):
     return p0, max(0.0, sum(v) / max(1, len(v)))
 
 
-def flag_family(units, min_count, ratio, baseline=None, adjusted=True):
-    """Flags for every unit of one family (plan P2.3): beta-binomial p against the family null (adjusted=False: the
-    plain binomial, reported as the 'unadjusted' variant), BH q, robust z, substance. Returns a list of booleans."""
+FamilyTest = __import__("collections").namedtuple("FamilyTest", "p0 rho rows")
+
+
+def family_test(units, min_count=20, ratio=2, baseline=None, adjusted=True):
+    """Plan P2.3 on one family of units [(count, n), ...]: beta-binomial p against the trimmed family null
+    (adjusted=False: plain binomial, the 'unadjusted' variant), BH q, robust z, flag. Returns the null it used
+    (p0, rho) and one (p, q, robust_z, flag) per unit, so every printed number is the one the flag used."""
     p0, rho = family_null(units)
     if baseline is not None:
         p0 = baseline
     if not adjusted:
         rho = 0.0
     rates = [c / n for c, n in units]
-    q = bh([betabinom_sf(c, n, p0, rho) for c, n in units])
-    return [flag(c, n, p0, q=qi, rz=robust_z(r, rates), min_count=min_count, ratio=ratio)
-            for (c, n), r, qi in zip(units, rates, q)]
+    ps = [betabinom_sf(c, n, p0, rho) for c, n in units]
+    qs = bh(ps)
+    out = []
+    for (c, n), r, p, q in zip(units, rates, ps, qs):
+        rz = robust_z(r, rates)
+        out.append((p, q, rz, flag(c, n, p0, q=q, rz=rz, min_count=min_count, ratio=ratio)))
+    return FamilyTest(p0, rho, out)
+
+
+def flag_family(units, min_count, ratio, baseline=None, adjusted=True):
+    """The flags of family_test (one boolean per unit)."""
+    return [r[3] for r in family_test(units, min_count, ratio, baseline, adjusted).rows]
 
 
 def flag_by_group(units, groups, min_count, ratio, adjusted=True):
