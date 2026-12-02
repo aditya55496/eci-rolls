@@ -135,6 +135,15 @@ def load(hub, state, tmp):
     return rolls, got
 
 
+def hash_rule_applies(hash_n, hash_gone, base_n, base_gone, margin=0.10):
+    """'#' boxes of a roll are treated as hidden deletions only if they vanish from the next roll far more often than
+    unmarked electors do (2026-12-02: 2026 SIR final 35.1 % vs 0.03 % -> yes; 2025 final 7.7 % vs 18.2 % and 2024 GE
+    0.8 % vs 1.2 % -> no, those '#' are corrections and their vanishing is ordinary turnover)."""
+    if not hash_n or not base_n:
+        return False
+    return hash_gone / hash_n - base_gone / base_n > margin
+
+
 def ac_flag(rate, z):
     """An AC stands out only with substance: |z| >= 2 AND at least 1 % removed (a draft->final step has almost no
     spread, so 0.17 % scored z 8 on the full S28 run)."""
@@ -228,8 +237,19 @@ def run(state, tmp, out):
     # could not read (2026-12-02: ECI_III - ours_III == '#' - B in 10/10 booths; state-wide 22,377 '#' boxes gone from
     # 2027 vs 22,405 predicted). A '#' box whose EPIC is absent from the NEXT roll state-wide is counted as deleted here.
     order = R.year_order([r[0] for r in con.execute("SELECT DISTINCT roll FROM v").fetchall()])
+    hash_rule = []
     for i, r_ in enumerate(order[:-1]):
         nx = order[i + 1]
+        hn, hg, bn, bg = con.execute(f"""
+            SELECT count(*) FILTER (WHERE ink AND mark LIKE '#%'),
+                   count(*) FILTER (WHERE ink AND mark LIKE '#%' AND epic NOT IN (SELECT epic FROM v WHERE roll = '{nx}')),
+                   count(*) FILTER (WHERE NOT (ink AND mark LIKE '#%')),
+                   count(*) FILTER (WHERE NOT (ink AND mark LIKE '#%') AND epic NOT IN (SELECT epic FROM v WHERE roll = '{nx}'))
+            FROM v WHERE roll = '{r_}'""").fetchone()
+        applies = hash_rule_applies(hn, hg, bn, bg)
+        hash_rule.append((r_, nx, hn, hg, bn, bg, applies))
+        if not applies:
+            continue
         cond = f"roll = '{r_}' AND ink AND mark LIKE '#%' AND epic NOT IN (SELECT epic FROM v WHERE roll = '{nx}')"
         marked += [(r_, a_, "deleted:#gone", n_) for a_, n_ in
                    con.execute(f"SELECT ac, count(*) FROM v WHERE {cond} GROUP BY ac ORDER BY ac").fetchall()]
@@ -577,6 +597,11 @@ def run(state, tmp, out):
               "corrections (marked_in_roll.csv).", ""]
     lines += [f"- {r}: {mtot.get((r, 'deleted'), 0):,} marked deleted, {mtot.get((r, 'unclear'), 0):,} unclear marks"
               for r in rolls if mtot.get((r, "deleted")) or mtot.get((r, "unclear"))]
+    lines += ["", "'#' rule per roll ('#' vanish rate vs unmarked vanish rate in the next roll; applied only if more than "
+              "10 points higher):", ""]
+    lines += [f"- {r_} -> {nx}: '#' {hg:,}/{hn:,} gone ({hg / max(1, hn):.1%}) vs unmarked {bg:,}/{bn:,} "
+              f"({bg / max(1, bn):.2%}): {'applied' if ap else 'not applied (corrections)'}"
+              for r_, nx, hn, hg, bn, bg, ap in hash_rule if hn]
     lines += ["", "## Steps (state-wide, ACs present in both rolls)", "",
               "| step | base | removed | transferred | added | removal rate |", "|---|---|---|---|---|---|"]
     lines += [f"| {s} | {b:,} | {r:,} | {t:,} | {a:,} | {rr:.2%} |" for s, b, r, t, a, rr in step_rows]

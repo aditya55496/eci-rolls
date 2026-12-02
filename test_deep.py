@@ -290,6 +290,10 @@ def main():
     check(whole_booth_marked_test(), "a whole booth stamped deleted counts as 60 removals, not as a missing PDF")
     check(supplement_test(), "Supplement-4 analysed beside the chain (lists, reasons, cross-checks), never as a roll")
 
+    check(D.hash_rule_applies(63693, 22377, 7117654, 2471) and not D.hash_rule_applies(24619, 1891, 8389498, 1526710)
+          and not D.hash_rule_applies(64163, 529, 8259054, 98255),
+          "'#'-gone rule applies only where '#' boxes vanish far above the background rate (2026 FIR yes; 2025 FIR, 2024 GE no)")
+
     item = D.deep_archive_item(S, "eci-s28-analysis", ["REPORT.md", "steps.csv"], "70-202612012300")
     check(item == {"key": "out/S28/_deep/70-202612012300", "payload": {"state": S, "keys": [
         "eci-s28-analysis/analysis/S28/deep/REPORT.md", "eci-s28-analysis/analysis/S28/deep/steps.csv"]}},
