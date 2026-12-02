@@ -16,9 +16,13 @@ S = "S28"
 R1, R2 = "S28-2026-SIR-FIR-1", "S28-2027-DR"
 
 
-def person(epic, ac, part, g="M", age=40, house="1", name=None, rel=None):
+LABEL = {"F": "पिता का नाम", "H": "पति का नाम", "M": "माता का नाम"}
+
+
+def person(epic, ac, part, g="M", age=40, house="1", name=None, rel=None, rtype=None):
     return {"part": str(part), "epic": epic, "name": name or f"N{epic}", "relation_name": rel or f"R{epic}",
-            "age": str(age), "gender": "महिला" if g == "F" else "पुरुष", "house_no": house, "not_voter_box": False}
+            "relation_label": LABEL.get(rtype, "अन्य"), "age": str(age), "gender": "महिला" if g == "F" else "पुरुष",
+            "house_no": house, "not_voter_box": False}
 
 
 def base_roll():
@@ -57,6 +61,13 @@ def build(tmp):
     # the same person-like record under two EPICs in two ACs
     r1.append(dict(person("E1019999", 1, 1, "M", 55, "9", "RAMLAL", "SHYAMLAL")))
     r1.append(dict(person("E2019999", 2, 1, "M", 55, "9", "RAMLAL", "SHYAMLAL")))
+    # irregularities in AC2 booth 6: a "son" older than his father in the same house, a correct father-son pair,
+    # a married woman aged 16; in 2027 the correct father's age jumps by 20 and the son's gender flips
+    r1 += [person("E2069001", 2, 6, "M", 30, "P1", "FATHERX", "GRANDX", "F"),
+           person("E2069002", 2, 6, "M", 40, "P1", "SONX", "FATHERX", "F"),
+           person("E2069003", 2, 6, "M", 65, "P2", "DADY", "GDADY", "F"),
+           person("E2069004", 2, 6, "M", 35, "P2", "KIDY", "DADY", "F"),
+           person("E2069005", 2, 6, "F", 16, "P3", "WIFEZ", "HUSBZ", "H")]
     write(tmp, R1, r1)
     # 2027 (text layer): everyone stays, 5 names in AC1 booth 1 read differently, and AC2 booth 2 gets 50 new electors
     lines = []
@@ -64,8 +75,9 @@ def build(tmp):
         ac = 1 if r["epic"].startswith("E1") else 2
         name = r["name"] + ("X" if r["epic"].startswith("E101") and int(r["epic"][-3:]) < 5 else "")
         lines.append({"state": S, "roll": R2, "ac": str(ac), "part": r["part"], "epic": r["epic"], "name": name,
-                      "relation_name": r["relation_name"], "age": str(int(r["age"]) + 1), "gender": r["gender"],
-                      "house_no": r["house_no"]})
+                      "relation_name": r["relation_name"], "relation_label": r["relation_label"],
+                      "age": str(int(r["age"]) + (21 if r["epic"] == "E2069003" else 1)),
+                      "gender": "महिला" if r["epic"] == "E2069004" else r["gender"], "house_no": r["house_no"]})
     for i in range(50):
         lines.append({"state": S, "roll": R2, "ac": "2", "part": "2", "epic": f"E2NEW{i:03d}", "name": f"NEW{i}",
                       "relation_name": f"RN{i}", "age": "19", "gender": "महिला" if i % 2 else "पुरुष", "house_no": "5"})
@@ -74,6 +86,23 @@ def build(tmp):
     for ac in (1, 2):
         blob = gzip.compress("\n".join(json.dumps(x) for x in lines if x["ac"] == str(ac)).encode())
         D.text_to_parquet(blob, os.path.join(tmp, S, R2, f"ac_{ac}", "data.parquet"))
+
+
+def resurrection_test():
+    rolls = ("S28-2025-FIR", "S28-2026-DR", "S28-2027-DR")
+    with tempfile.TemporaryDirectory() as tmp:
+        for i, roll in enumerate(rolls):
+            rows = [person(f"E101{j:03d}", 1, 1, "F" if j % 2 else "M", 30 + j, str(j)) for j in range(60)]
+            if i != 1:
+                rows.append(person("E1019500", 1, 1, "M", 44 + i, "x"))
+            p = os.path.join(tmp, S, roll, "ac_1", "data.parquet")
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            pq.write_table(pa.Table.from_pylist(rows), p)
+        out = {}
+        D.run(S, tmp, out)
+    rows = [r for r in read(out, "irregularities.csv") if r["check"] == "removed_then_back"]
+    return rows == [{"scope": "S28-2025-FIR->S28-2026-DR", "check": "removed_then_back", "ac": "1", "part": "1",
+                     "count": "1"}]
 
 
 def read(out, name):
@@ -169,6 +198,18 @@ def main():
     finally:
         _sys.modules["requests"] = real
     check(got == b"PARQ" and calls["n"] == 3, f"a download survives 2 broken connections (calls {calls['n']})")
+
+    irr = {(r["scope"], r["check"], r["ac"], r["part"]): int(r["count"]) for r in read(out, "irregularities.csv")}
+    check(irr.get((R1, "parent_younger_than_child", "2", "6")) == 1, f"son older than his father flagged (got {irr})")
+    check(not any(k[1].startswith("parent_") and k[:1] == (R1,) and k[2:] == ("2", "6") and k[1] != "parent_younger_than_child"
+                  for k in irr), "a correct father-son pair is not flagged")
+    check(irr.get((R1, "married_under_18", "2", "6")) == 1, "married woman aged 16 flagged")
+    check(irr.get((f"{R1}->{R2}", "age_change_off_by_5plus", "2", "6")) == 1, "impossible age jump for one EPIC flagged")
+    check(irr.get((f"{R1}->{R2}", "gender_flip", "2", "6")) == 1, "gender flip for one EPIC flagged")
+    check("## Irregularities" in rep and "SONX" not in rep and "E2069002" not in rep,
+          "report has an irregularities section without names or EPICs")
+    check("irregular_examples.parquet" in out, "examples with EPICs kept in a private file for checking against PDFs")
+    check(resurrection_test(), "an EPIC removed in one roll and back in a later one is flagged")
 
     item = D.deep_archive_item(S, "eci-s28-analysis", ["REPORT.md", "steps.csv"], "70-202612012300")
     check(item == {"key": "out/S28/_deep/70-202612012300", "payload": {"state": S, "keys": [

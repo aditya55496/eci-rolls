@@ -67,7 +67,7 @@ def p_two_sided(z):
     return math.erfc(abs(z) / math.sqrt(2))
 
 
-TEXT_COLS = ("part", "epic", "name", "relation_name", "age", "gender", "house_no")
+TEXT_COLS = ("part", "epic", "name", "relation_name", "relation_label", "age", "gender", "house_no")
 PLACEHOLDER_HOUSE = ("", "0", "00", "000", "-", ".", "nan", "none", "null", "na")
 CONGESTION = 25
 
@@ -192,6 +192,9 @@ def run(state, tmp, out):
              TRY_CAST(part AS INT) AS part, upper(trim(CAST(epic AS VARCHAR))) AS epic,
              trim(CAST(name AS VARCHAR)) AS name, trim(CAST(relation_name AS VARCHAR)) AS rel,
              TRY_CAST(age AS INT) AS age, lower(trim(CAST(house_no AS VARCHAR))) AS house,
+             CASE WHEN CAST(relation_label AS VARCHAR) LIKE '%पिता%' THEN 'F'
+                  WHEN CAST(relation_label AS VARCHAR) LIKE '%पति%' THEN 'H'
+                  WHEN CAST(relation_label AS VARCHAR) LIKE '%माता%' THEN 'M' ELSE 'O' END AS rtype,
              CASE WHEN CAST(gender AS VARCHAR) LIKE '%पुरुष%' OR upper(CAST(gender AS VARCHAR)) IN ('M','MALE') THEN 'M'
                   WHEN CAST(gender AS VARCHAR) LIKE '%महिला%' OR upper(CAST(gender AS VARCHAR)) IN ('F','FEMALE') THEN 'F'
                   WHEN CAST(gender AS VARCHAR) LIKE '%तृतीय%' THEN 'T' ELSE '?' END AS g
@@ -204,7 +207,7 @@ def run(state, tmp, out):
     acs = sorted(r[0] for r in con.execute("SELECT DISTINCT ac FROM v").fetchall())
     lines = [f"# {state} deep analysis", "", f"ACs with data: {len(acs)}; rolls: {', '.join(rolls)}", ""]
 
-    step_rows, ac_rows, booth_rows, removed_parts, add_rows, excluded = [], [], [], [], [], []
+    step_rows, ac_rows, booth_rows, removed_parts, add_rows, excluded, irr_ex = [], [], [], [], [], [], []
     for a, b in zip(rolls, rolls[1:]):
         step = f"{a}->{b}"
         con.execute(f"CREATE OR REPLACE TEMP TABLE A AS SELECT * FROM v WHERE roll='{a}'")
@@ -251,6 +254,13 @@ def run(state, tmp, out):
             LEFT JOIN arrived ON arrived.epic = B.epic AND arrived.ac = B.ac AND arrived.part IS NOT DISTINCT FROM B.part
             GROUP BY B.ac, B.part HAVING count(*) >= ?""", [MIN_BOOTH]).fetchall():
             add_rows.append((step, ac, part, n, new_n, round(new_n / n, 4)))
+        # the same EPIC in both rolls: an age change far from the years between them, or a gender flip (OCR caveat)
+        gap_y = int(b.split("-")[1]) - int(a.split("-")[1])
+        for chk, cond in (("age_change_off_by_5plus", f"abs((B.age - A.age) - {gap_y}) >= 5"),
+                          ("gender_flip", "A.g IN ('M','F') AND B.g IN ('M','F') AND A.g <> B.g")):
+            irr_ex.append(to_arrow(con, f"""SELECT '{step}' AS scope, '{chk}' AS check, B.ac, B.part, B.epic,
+                A.age AS age_before, B.age AS age_after, A.g AS g_before, B.g AS g_after
+                FROM A JOIN B USING (epic) WHERE A.age IS NOT NULL AND B.age IS NOT NULL AND {cond}"""))
         per = con.execute("""
             SELECT A.ac, count(*) AS base,
                    count(gone2.epic) FILTER (WHERE NOT gone2.transferred) AS removed,
@@ -340,6 +350,46 @@ def run(state, tmp, out):
         radar.append((roll, ac, part, n, f, m, fpm, fpm is not None and (fpm < 700 or fpm > 1300), c100, round(q, 6),
                       c100 >= 5 and q < 0.01, young, hcount.get((roll, ac, part), 0), hmax.get((roll, ac, part), 0)))
 
+    # irregularities inside each roll. Parent: the child's relation (father/mother) names exactly one elector of that
+    # sex in the same house of the same booth; flag a parent younger than the child or less than 15 years older.
+    # Married under 18: a woman listed with her husband's name, aged < 18. 2027 is exact text (no OCR doubt).
+    irr_ex.append(to_arrow(con, f"""
+        WITH pairs AS (
+          SELECT c.roll, c.ac, c.part, c.epic, p.age AS parent_age, c.age AS child_age,
+                 count(*) OVER (PARTITION BY c.roll, c.epic) AS candidates
+          FROM v c JOIN v p ON c.roll = p.roll AND c.ac = p.ac AND c.part IS NOT DISTINCT FROM p.part AND c.house = p.house
+                           AND c.rel = p.name AND p.epic <> c.epic
+          WHERE c.rtype IN ('F', 'M') AND ((c.rtype = 'F' AND p.g = 'M') OR (c.rtype = 'M' AND p.g = 'F'))
+            AND c.house IS NOT NULL AND c.house NOT IN ({ph}) AND c.rel <> '' AND c.age IS NOT NULL AND p.age IS NOT NULL)
+        SELECT roll AS scope, CASE WHEN parent_age < child_age THEN 'parent_younger_than_child'
+                                   ELSE 'parent_under_15_years_older' END AS check,
+               ac, part, epic, parent_age AS age_before, child_age AS age_after, NULL AS g_before, NULL AS g_after
+        FROM pairs WHERE candidates = 1 AND parent_age - child_age < 15
+        UNION ALL
+        SELECT roll, 'married_under_18', ac, part, epic, NULL, age, NULL, g FROM v
+        WHERE rtype = 'H' AND g = 'F' AND age IS NOT NULL AND age < 18"""))
+    # removed, then back: an EPIC absent from the next roll state-wide but present in a later one (e.g. deleted in the
+    # SIR draft, present again in the 2027 SSR). Booths left out for a missing PDF are not counted.
+    for i in range(len(rolls) - 2):
+        a, b, later = rolls[i], rolls[i + 1], rolls[i + 2:]
+        step = f"{a}->{b}"
+        lat = ", ".join(f"'{r}'" for r in later)
+        ex = [(int(x[1]), x[2]) for x in excluded if x[0] == step]
+        skip = " AND NOT (" + " OR ".join(f"(A.ac = {ac_} AND A.part = {p_})" for ac_, p_ in ex) + ")" if ex else ""
+        irr_ex.append(to_arrow(con, f"""
+            SELECT '{step}' AS scope, 'removed_then_back' AS check, A.ac, A.part, A.epic, NULL AS age_before,
+                   NULL AS age_after, NULL AS g_before, NULL AS g_after
+            FROM (SELECT DISTINCT ac, part, epic FROM v WHERE roll = '{a}') A
+            WHERE NOT EXISTS (SELECT 1 FROM v WHERE roll = '{b}' AND v.epic = A.epic)
+              AND EXISTS (SELECT 1 FROM v WHERE roll IN ({lat}) AND v.epic = A.epic){skip}"""))
+    import pyarrow as pa
+    irr_tab = pa.concat_tables([t.cast(irr_ex[0].schema) for t in irr_ex]) if irr_ex else None
+    con.register("irr_tab", irr_tab)
+    irr_rows = con.execute("""SELECT scope, "check", ac, part, count(*) FROM irr_tab
+                              GROUP BY ALL ORDER BY scope, "check", ac, part""").fetchall()
+    irr_tot = con.execute("""SELECT scope, "check", count(*), count(DISTINCT ac) FROM irr_tab GROUP BY ALL
+                             ORDER BY "check", scope""").fetchall()
+
     # the same person-like record (name, relation name, gender, age band) under different EPICs in different ACs
     cross_dups = con.execute("""
         SELECT roll, count(*) AS groups, sum(n) AS records FROM (
@@ -396,8 +446,13 @@ def run(state, tmp, out):
     csv("ocr_vs_2027.csv", ["ocr_roll", "text_roll", "ac", "matched_epics", "name_exact", "age_within_1",
                             "gender_match"], ocr_vs)
     csv("excluded_booths.csv", ["step", "ac", "part", "missing_in"], excluded)
+    csv("irregularities.csv", ["scope", "check", "ac", "part", "count"], irr_rows)
     import pyarrow as pa
     import pyarrow.parquet as pq
+    if irr_tab is not None and irr_tab.num_rows:
+        buf = io.BytesIO()
+        pq.write_table(irr_tab, buf, compression="zstd")
+        out["irregular_examples.parquet"] = buf.getvalue()             # private: EPICs, for checking against the PDFs
     if removed_parts:
         buf = io.BytesIO()
         pq.write_table(pa.concat_tables(removed_parts), buf, compression="zstd")
@@ -454,6 +509,22 @@ def run(state, tmp, out):
               "An upper bound dominated by namesakes (common names and fathers' names across 70 ACs): context, not a "
               "finding. Individual pairs need checking against the PDFs before anything is said about them.", ""]
     lines += [f"- {r}: {g:,} groups, {n:,} records [Unknown: mostly namesakes]" for r, g, n in cross_dups]
+    what = {"parent_younger_than_child": "parent younger than the child (same house, relation name = parent's name)",
+            "parent_under_15_years_older": "parent less than 15 years older than the child",
+            "married_under_18": "woman listed with a husband, aged under 18",
+            "age_change_off_by_5plus": "same EPIC, age change 5+ years off the years between the rolls",
+            "gender_flip": "same EPIC, gender changed between the rolls",
+            "removed_then_back": "EPIC gone from the next roll state-wide, back in a later roll"}
+    lines += ["", "## Irregularities (counts; EPICs only in the private irregular_examples.parquet)", "",
+              "2027 is the exact text layer, so its counts carry no OCR error; counts on OCR'd rolls include misreads "
+              "(names, ages). Parent checks match by name inside one house, so namesakes can create false hits. "
+              "Check examples against the PDFs before quoting any.", "",
+              "| check | roll / step | records | ACs |", "|---|---|---|---|"]
+    lines += [f"| {what.get(c, c)} | {sc} | {n:,} | {na} |" for sc, c, n, na in irr_tot]
+    worst = sorted(irr_rows, key=lambda r: -r[4])[:15]
+    lines += ["", "Booths with the most irregular records:", ""]
+    lines += [f"- {r[0]} AC {r[2]} part {r[3]}: {r[4]} x {what.get(r[1], r[1])}{near_gap(excluded, r[0], r[2], r[3])}"
+              for r in worst]
     if ocr_vs:
         tot = sum(r[3] for r in ocr_vs)
         w = lambda i: sum(r[i] * r[3] for r in ocr_vs) / max(1, tot)   # noqa: E731
