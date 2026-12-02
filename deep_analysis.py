@@ -123,6 +123,15 @@ def load(hub, state, tmp):
             text_to_parquet(b, os.path.join(tmp, state, tid, f"ac_{ac}", "data.parquet"))
         got += _fetch(hub, P["text"], [f"{P['text']}/text/{tid}/{ac}.jsonl.gz" for ac in st["acs"]], tmp, conv)
         rolls = R.year_order(rolls + [tid])
+    sup = [R.roll_id(state, r) for r in R.all_rolls(state) if "SUPP" in r.upper()]
+    if sup:
+        def conv_s(k, b):
+            rel = k.split("/parquet/", 1)[1]
+            path = os.path.join(tmp, "supplements", rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            open(path, "wb").write(b)
+        got += _fetch(hub, P["parquet"], [f"{P['parquet']}/parquet/{state}/{rid}/ac_{ac}/data.parquet"
+                                          for rid in sup for ac in st["acs"]], tmp, conv_s)
     return rolls, got
 
 
@@ -443,6 +452,43 @@ def run(state, tmp, out):
           GROUP BY roll, name, rel, g, age // 2 HAVING count(DISTINCT ac) > 1 AND count(DISTINCT epic) > 1)
         GROUP BY roll ORDER BY roll""").fetchall()
 
+    # Supplement (a change list published between rolls, e.g. Supplement-4 of Oct 2025): analysed beside the chain.
+    # Additions should appear in the next roll; deletions should be in the previous roll and gone from the next.
+    supp_rows = []
+    import glob as _glob
+    sroot = os.path.join(tmp, "supplements", state)
+    if _glob.glob(f"{sroot}/*/*/data.parquet"):
+        con.execute(f"""
+          CREATE TABLE s AS
+          SELECT regexp_extract(filename, '/{state}/([^/]+)/', 1) AS roll,
+                 CAST(regexp_extract(filename, 'ac_([0-9]+)', 1) AS INT) AS ac, upper(trim(CAST(epic AS VARCHAR))) AS epic,
+                 CASE WHEN CAST(section AS VARCHAR) LIKE '%परिवर्धन%' THEN 'additions'
+                      WHEN CAST(section AS VARCHAR) LIKE '%विलोपन%' THEN 'deletions'
+                      WHEN CAST(section AS VARCHAR) LIKE '%संशोधन%' THEN 'corrections' ELSE 'other' END AS list,
+                 TRY_CAST(age AS INT) AS age,
+                 CASE WHEN CAST(gender AS VARCHAR) LIKE '%महिला%' OR upper(CAST(gender AS VARCHAR)) IN ('F','FEMALE') THEN 'F'
+                      WHEN CAST(gender AS VARCHAR) LIKE '%पुरुष%' OR upper(CAST(gender AS VARCHAR)) IN ('M','MALE') THEN 'M'
+                      ELSE '?' END AS g,
+                 CASE WHEN coalesce(TRY_CAST(code_ink AS BOOLEAN), false) THEN substr(coalesce(CAST(code AS VARCHAR), ''), 1, 1)
+                      ELSE '' END AS reason
+          FROM read_parquet('{sroot}/*/*/data.parquet', filename=true, union_by_name=true)
+          WHERE coalesce(TRY_CAST(not_voter_box AS BOOLEAN), false) = false
+            AND epic IS NOT NULL AND trim(CAST(epic AS VARCHAR)) <> ''""")
+        for srid in [r[0] for r in con.execute("SELECT DISTINCT roll FROM s ORDER BY 1").fetchall()]:
+            sy = int(srid.split("-")[1])
+            prev = next((r for r in reversed(rolls) if int(r.split("-")[1]) <= sy), None)
+            nxt = next((r for r in rolls if int(r.split("-")[1]) > sy), None)
+            for ac_, lst, n, f_, inp, inn, reasons in con.execute(f"""
+                SELECT ac, list, count(*), count(*) FILTER (WHERE g = 'F'),
+                       count(*) FILTER (WHERE epic IN (SELECT epic FROM v WHERE roll = '{prev}')),
+                       count(*) FILTER (WHERE epic IN (SELECT epic FROM v WHERE roll = '{nxt}')),
+                       string_agg(DISTINCT reason, '') FILTER (WHERE reason <> '')
+                FROM s WHERE roll = '{srid}' GROUP BY ac, list ORDER BY ac, list""").fetchall():
+                rc = con.execute(f"""SELECT string_agg(reason || ':' || n, ' ' ORDER BY reason) FROM (
+                    SELECT reason, count(*) AS n FROM s WHERE roll = '{srid}' AND ac = {ac_} AND list = '{lst}'
+                    AND reason <> '' GROUP BY reason)""").fetchone()[0] or ""
+                supp_rows.append((srid, prev, nxt, ac_, lst, n, f_, inp, inn, n - inn, rc))
+
     # OCR quality on real data: the last OCR'd roll against the exact text layer, joined by EPIC inside each AC
     hint = R.state(state).get("hint_roll")
     text_roll = R.roll_id(state, hint) if hint else None
@@ -492,6 +538,8 @@ def run(state, tmp, out):
                             "gender_match"], ocr_vs)
     csv("excluded_booths.csv", ["step", "ac", "part", "missing_in"], excluded)
     csv("marked_in_roll.csv", ["roll", "ac", "mark", "electors"], marked)
+    csv("supplement_summary.csv", ["supplement", "prev_roll", "next_roll", "ac", "list", "records", "women", "in_prev_roll",
+                                   "in_next_roll", "gone_from_next_roll", "reasons"], supp_rows)
     csv("namesake_baseline.csv", ["roll", "scope", "pairs", "parent_younger", "parent_under_15", "rate_younger",
                                   "rate_under_15"], namesake)
     csv("irregularities.csv", ["scope", "check", "ac", "part", "count"], irr_rows)
@@ -591,6 +639,16 @@ def run(state, tmp, out):
     lines += ["", "Booths with the most irregular records:", ""]
     lines += [f"- {r[0]} AC {r[2]} part {r[3]}: {r[4]} x {what.get(r[1], r[1])}{near_gap(excluded, r[0], r[2], r[3])}"
               for r in worst]
+    if supp_rows:
+        agg = collections.defaultdict(lambda: [0, 0, 0, 0])
+        for r in supp_rows:
+            a_ = agg[(r[0], r[1], r[2], r[4])]
+            a_[0] += r[5]; a_[1] += r[6]; a_[2] += r[7]; a_[3] += r[8]
+        lines += ["", "## Supplement (change lists between rolls, analysed beside the chain; OCR accuracy on supplements "
+                  "about 96 %, see the method notes)", "",
+                  "| supplement | list | records | women | in previous roll | in next roll |", "|---|---|---|---|---|---|"]
+        for (srid, prev, nxt, lst), (n, f_, inp, inn) in sorted(agg.items()):
+            lines.append(f"| {srid} ({prev} -> {nxt}) | {lst} | {n:,} | {f_ / max(1, n):.1%} | {inp:,} | {inn:,} |")
     if ocr_vs:
         tot = sum(r[3] for r in ocr_vs)
         w = lambda i: sum(r[i] * r[3] for r in ocr_vs) / max(1, tot)   # noqa: E731

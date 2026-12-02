@@ -136,6 +136,38 @@ def whole_booth_marked_test():
     return read(out, "excluded_booths.csv") == [] and steps[0]["removed_statewide"] == "60"
 
 
+def supplement_test():
+    """Supplement-4 is a change list, analysed beside the chain: additions should appear in the next roll, deletions should
+    be in the previous roll and gone from the next. It must never enter the roll chain."""
+    prev, nxt = "S28-2025-FIR", "S28-2026-DR"
+    with tempfile.TemporaryDirectory() as tmp:
+        base = [person(f"E101{j:03d}", 1, 1, "F" if j % 2 else "M", 30 + j, str(j)) for j in range(60)]
+        for roll, rows in ((prev, base), (nxt, [r for r in base if r["epic"] not in ("E101000", "E101001")]
+                                         + [person("E1019001", 1, 1, "F", 19, "x"), person("E1019002", 1, 1, "M", 18, "y")])):
+            p = os.path.join(tmp, S, roll, "ac_1", "data.parquet")
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            pq.write_table(pa.Table.from_pylist(rows), p)
+        sup = [dict(person("E1019001", 1, 1, "F", 19, "x"), section="1-घटक I - परिवर्धन की सूची"),
+               dict(person("E1019002", 1, 1, "M", 18, "y"), section="1-घटक I - परिवर्धन की सूची"),
+               dict(person("E101000", 1, 1, "M", 30, "0"), section="2-घटक II - विलोपन की सूची", code="E", code_ink=True),
+               dict(person("E101001", 1, 1, "F", 31, "1"), section="2-घटक II - विलोपन की सूची", code="S", code_ink=True),
+               dict(person("E101005", 1, 1, "F", 35, "5"), section="3-घटक III - संशोधन की सूची")]
+        p = os.path.join(tmp, "supplements", S, "S28-2025-SUPP-4", "ac_1", "data.parquet")
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        pq.write_table(pa.Table.from_pylist(sup), p)
+        out = {}
+        D.run(S, tmp, out)
+    steps = read(out, "steps.csv")
+    sm = {r["list"]: r for r in read(out, "supplement_summary.csv") if r["ac"] == "1"}
+    ok = [s_["step"] for s_ in steps] == [f"{prev}->{nxt}"]                       # the supplement is not a roll
+    ok &= sm.get("additions", {}).get("records") == "2" and sm["additions"].get("in_next_roll") == "2"
+    ok &= sm.get("deletions", {}).get("records") == "2" and sm["deletions"].get("in_prev_roll") == "2" \
+        and sm["deletions"].get("gone_from_next_roll") == "2" and sm["deletions"].get("reasons") == "E:1 S:1"
+    ok &= sm.get("corrections", {}).get("records") == "1"
+    ok &= "## Supplement" in out["REPORT.md"].decode()
+    return ok
+
+
 def read(out, name):
     return list(csv.DictReader(io.StringIO(out[name].decode())))
 
@@ -255,6 +287,7 @@ def main():
     check("irregular_examples.parquet" in out, "examples with EPICs kept in a private file for checking against PDFs")
     check(resurrection_test(), "an EPIC removed in one roll and back in a later one is flagged")
     check(whole_booth_marked_test(), "a whole booth stamped deleted counts as 60 removals, not as a missing PDF")
+    check(supplement_test(), "Supplement-4 analysed beside the chain (lists, reasons, cross-checks), never as a roll")
 
     item = D.deep_archive_item(S, "eci-s28-analysis", ["REPORT.md", "steps.csv"], "70-202612012300")
     check(item == {"key": "out/S28/_deep/70-202612012300", "payload": {"state": S, "keys": [
