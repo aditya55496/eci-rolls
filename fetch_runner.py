@@ -328,7 +328,11 @@ def do_captcha(hub, state, ac, roll, spec):
     have = set(hub.known([st.rid(n) for n in scope]))
     stored = [n for n in scope if st.rid(n) in have]
     todo = [n for n in scope if st.rid(n) not in have]
-    district = plist[0]["districtCd"]
+    district = next((str(p.get("districtCd") or p.get("districtCode"))
+                     for p in plist if p.get("districtCd") or p.get("districtCode")), "")
+    if not district:
+        raise RuntimeError(f"no districtCd/districtCode in part-list for {roll} AC {ac} "
+                           f"({len(plist)} parts); portal schema changed or wrong roll")
     part_re = re.compile(rf"-{re.escape(spec.get('lang', 'HIN'))}-(\d+)-WI\.pdf$")
     # supplements: 100 parts per captcha (AC 7: 173 PDFs in 2 captchas, 54 s, 2026-12-01); other rolls CHUNK (GE: 60 failed)
     rounds, why, absent, missing = 0, {}, {}, []

@@ -50,6 +50,26 @@ STATES = {
         "nohint_set": "j2Ps",                          # model set without hints
         "form_set": "j5r4",                            # captcha-roll OCR (GE 2024): s1d-labs' formocr set, no hints
     },
+    "S19": {
+        "name": "Punjab",
+        "lang": "PAN",
+        "acs": list(range(1, 118)),
+        "rolls": ["2026-DR", "2026-FIR", "2027-DR"],
+        "run_rolls": ["2026-DR", "2026-FIR", "2027-DR", "2024-GE", "2025-DR", "2025-FIR", "2025-SUPP4"],
+        "captcha_rolls": ["2024-GE", "2025-DR", "2025-FIR", "2025-SUPP4"],
+        # No pre-downloaded Drive archive for Punjab (unlike S28): every captcha roll goes through the form
+        # door (fetch_in), served only from an Indian IP (GCP Mumbai, proven 2026-12-19/20).
+        "archives": {},
+        "ocr_groups": {"2024-GEN-FIR": ["2024-GE"], "2025-SSR": ["2025-DR", "2025-FIR"]},
+        "ocr_rolls": ["2026-DR", "2026-FIR"],
+        "hint_roll": "2027-DR",
+        # Punjabi (Gurmukhi): model_sets.json panH4 = "Punjab SIR (lang-pan r3, owner 2026-11-26): every S19 AC has a
+        # 2027 Punjabi roll (hints); 3 int8 CRNNs + Tesseract pan; Punjabi canon hint compare". Only pan set upstream;
+        # form-route 2024/2025 coverage [Unknown] - verify on canary, request a pan form set from s1d-labs if low.
+        "hint_set": "panH4",
+        "nohint_set": "panH4",
+        "form_set": "panH4",
+    },
 }
 
 PREFIX = "eci"                       # hub project names: eci-<state>-<stage>
