@@ -116,6 +116,31 @@ def in_india():
     return _country[0] == "IN"
 
 
+def india_preflight():
+    """Fail fast (exit 78) if this India box cannot actually fetch captchas, so it never
+    claims hub work and silently burns the captcha budget. Runs before any claim."""
+    import socket
+    errs = []
+    if not in_india():
+        errs.append("IP is not Indian")
+    for host in ("gateway-vpd.eci.gov.in", "gateway-voters.eci.gov.in"):
+        try:
+            socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+        except Exception as e:  # noqa: BLE001
+            errs.append(f"DNS {host}: {type(e).__name__}")
+    for m in ("ddddocr", "onnxruntime"):
+        try:
+            __import__(m)
+        except Exception as e:  # noqa: BLE001
+            errs.append(f"import {m}: {type(e).__name__}")
+    for v in ("SCRAPE_HUB_URL", "SCRAPE_HUB_TOKEN"):
+        if not os.environ.get(v):
+            errs.append(f"missing {v}")
+    if errs:
+        sys.stderr.write("PREFLIGHT FAILED: " + "; ".join(errs) + "\n")
+        sys.exit(78)
+
+
 # -- the muscle for the light stages ------------------------------------------------------------------------------
 
 RUNNER = {"fetch": "fetch_runner.py", "fetch_ar": "fetch_runner.py", "fetch_in": "fetch_runner.py", "text": "ssrtext_task.py",
@@ -152,7 +177,7 @@ def drain_light(code, stage, minutes=None, procs=None, slot=0, slots=1):
 if __name__ == "__main__":
     import argparse
     ap = argparse.ArgumentParser(description="seed/read the pipeline; `india` drains the captcha door on an Indian IP")
-    ap.add_argument("cmd", choices=["setup", "seed", "advance", "counts", "price", "india", "india-loop"])
+    ap.add_argument("cmd", choices=["setup", "seed", "advance", "counts", "reconcile", "price", "india", "india-loop"])
     ap.add_argument("state")
     ap.add_argument("--acs")
     ap.add_argument("--rolls")
@@ -169,12 +194,16 @@ if __name__ == "__main__":
         advance(code, a.acs)
     elif a.cmd == "counts":
         print(json.dumps(counts(code), indent=2))
+    elif a.cmd == "reconcile":
+        if code != "S19" or a.rolls is not None:
+            ap.error("reconcile requires S19 and all seven rolls")
+        from completeness import reconcile_s19
+        sys.exit(reconcile_s19(EP.ints(a.acs) if a.acs is not None else None))
     elif a.cmd == "price":
         print(f"light (fetch+parquet) worst ${light_worst(['fetch', 'parquet']):.2f}; "
               f"OCR {a.n} x {a.hours}h worst ${ocr_worst(a.n, a.hours):.2f}")
     elif a.cmd == "india":
-        if not in_india():
-            sys.exit("this machine's IP is not Indian; the captcha door's file server will time out")
+        india_preflight()
         if a.rolls:
             seed_fetch(code, a.acs, a.rolls)
         rc = drain_light(code, "fetch_in")
@@ -184,8 +213,7 @@ if __name__ == "__main__":
     elif a.cmd == "india-loop":
         # The India worker (his server mode, geo=IN): drain the captcha queue whenever the hub has work for it; the
         # hourly Modal tick seeds it. One process: captchas are paced per IP. Run on the codespace, kept open over SSH.
-        if not in_india():
-            sys.exit("this machine's IP is not Indian; the captcha door's file server will time out")
+        india_preflight()
         while True:
             c = counts(code, ["fetch_in"])["fetch_in"]
             if busy(c):
