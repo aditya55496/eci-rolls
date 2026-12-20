@@ -40,3 +40,20 @@ class PunjabPlanner(unittest.TestCase):
             ep.plan_ocr(None, "S19", R.state("S19"), R.projects("S19"), [],
                         SimpleNamespace(parts="", include_partial=False, nohint=True))
 
+
+    def test_worker_accepts_version_and_set_of_each_planned_item(self):
+        import hi_common as H
+        for row in self.plan().values():
+            self.assertEqual(H.payload_version(row), 3)
+            self.assertEqual(H.choose_set(row, {})[0], "panH4")
+
+    def test_ocr_paths_match_state_parquet_reader(self):
+        import ocr_any_task as worker
+        import hi_common as H
+        for item in self.plan().values():
+            with self.subTest(group=item.get("roll_group")):
+                self.assertEqual(worker.output_base(item),
+                                 H.ocr_base("S19", 1, item.get("roll_group")))
+        self.assertEqual(worker.output_base(dict(state="S10", ac=60, lang="ENG")), "ocr/S10/ENG/60")
+        self.assertEqual(worker.output_base(dict(state="S19", ac=1, lang="PAN")), "ocr/S19/PAN/1")
+

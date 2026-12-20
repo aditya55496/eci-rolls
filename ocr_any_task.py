@@ -159,6 +159,18 @@ def run_eci(pdfs, hints_path, ms, dirs, year, tmp):
     return recs, summs, cpu
 
 
+def output_base(p):
+    """The Punjab state project shares paths with its Parquet reader and archive planner.
+    The separate multilingual project keeps its language directory.
+    """
+    state, ac, lang = str(p["state"]), int(p["ac"]), p.get("lang") or "HIN"
+    if p.get("state_layout"):
+        if (state, lang, p.get("v")) != ("S19", "PAN", 3):
+            raise ValueError("unexpected state layout")
+        return H.ocr_base(state, ac, p.get("roll_group"))
+    return H.ocr_base(state, ac, p.get("roll_group"), lang)
+
+
 def do_item(hub, item, settings=None, fetch=None, upload=None):
     """fetch(keys, dest) -> {key: path or None} (default: hub read links); upload(files) (default: hub.upload_many).
     Returns the hub record of the part."""
@@ -171,7 +183,7 @@ def do_item(hub, item, settings=None, fetch=None, upload=None):
     lang = p.get("lang") or "HIN"      # engocr (payload v 3): ENG / TAM SIR rolls, output ocr/<state>/<lang>/<ac>
     if lang not in H.LANGS:
         raise RuntimeError(f"lang {lang} not supported (eci_ocr reads {', '.join(H.LANGS)})")
-    base = H.ocr_base(state, ac, group, lang)
+    base = output_base(p)
     keys = {r: k for r, k in (p.get("keys") or {}).items() if k}
     if not keys:
         raise RuntimeError("payload has no PDF keys")

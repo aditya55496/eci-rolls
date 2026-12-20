@@ -214,7 +214,8 @@ def plan_ocr(hub, code, S, P, acs, a):
                     keys = {R.roll_id(code, r): s["keys"][str(part)] for r, s in sums.items() if str(part) in s["keys"]}
                     extra = [R.roll_id(code, r) for r, s in sums.items() if part in s.get("extra", [])]
                     items.append({"key": f"{code}/{ac}/{part}", "payload": {
-                        "v": 1, "state": code, "ac": ac, "part": part, "lang": S["lang"], "keys": keys,
+                        **({"v": 3, "state_layout": True} if code == "S19" else {"v": 1}),
+                        "state": code, "ac": ac, "part": part, "lang": S["lang"], "keys": keys,
                         "hints": hints, "model_set": mset, **({"extra_rolls": extra} if extra else {})}})
         # Older Punjab forms also use panH4. Compute this independently of the SIR pair:
         # the pair may already be queued while these rolls are still arriving.
@@ -239,7 +240,8 @@ def plan_ocr(hub, code, S, P, acs, a):
                     continue
                 keys = {rid: sums[rid]["keys"][str(part)] for rid in rids if str(part) in sums[rid]["keys"]}
                 items.append({"key": f"{code}/{gid}/{ac}/{part}", "payload": {
-                    "v": 2, "state": code, "ac": ac, "part": part, "lang": S["lang"], "keys": keys,
+                    **({"v": 3, "state_layout": True} if code == "S19" else {"v": 2}),
+                    "state": code, "ac": ac, "part": part, "lang": S["lang"], "keys": keys,
                     "hints": form_hints, "model_set": S["form_set"], "roll_group": gid}})
     seed(P["ocr"], items, "ocr")
     print(f"ocr held: {len(held)} ACs" + (f" (e.g. AC {next(iter(held))}: {next(iter(held.values()))})" if held else ""))
