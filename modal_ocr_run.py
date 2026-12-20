@@ -22,7 +22,7 @@ ITEM_SLACK_H = 1.0           # a worker past its deadline still finishes the par
 
 image = (
     modal.Image.debian_slim(python_version="3.12")
-    .apt_install("git", "tesseract-ocr", "tesseract-ocr-hin", "tesseract-ocr-eng")
+    .apt_install("git", "tesseract-ocr", "tesseract-ocr-hin", "tesseract-ocr-eng", "tesseract-ocr-pan")
     .pip_install(
         "requests>=2.31", "cryptography>=42", "pymupdf>=1.24", "fonttools>=4.50",
         "onnxruntime==1.32.0", "opencv-python-headless==4.10.0.84", "numpy==2.3.5",
