@@ -222,9 +222,9 @@ def run(state, tmp, out):
                   WHEN CAST(relation_label AS VARCHAR) LIKE '%माता%' THEN 'M' ELSE 'O' END AS rtype,
              coalesce(CAST(flags AS VARCHAR), '') AS fl,
              coalesce(CAST(code AS VARCHAR), '') AS mark, coalesce(TRY_CAST(code_ink AS BOOLEAN), false) AS ink,
-             CASE WHEN CAST(gender AS VARCHAR) LIKE '%पुरुष%' OR upper(CAST(gender AS VARCHAR)) IN ('M','MALE') THEN 'M'
-                  WHEN CAST(gender AS VARCHAR) LIKE '%महिला%' OR upper(CAST(gender AS VARCHAR)) IN ('F','FEMALE') THEN 'F'
-                  WHEN CAST(gender AS VARCHAR) LIKE '%तृतीय%' THEN 'T' ELSE '?' END AS g
+             CASE WHEN CAST(gender AS VARCHAR) LIKE '%पुरुष%' OR CAST(gender AS VARCHAR) LIKE '%ਪੁਰਸ਼%' OR upper(CAST(gender AS VARCHAR)) IN ('M','MALE') THEN 'M'
+                  WHEN CAST(gender AS VARCHAR) LIKE '%महिला%' OR CAST(gender AS VARCHAR) LIKE '%ਇਸਤਰੀ%' OR upper(CAST(gender AS VARCHAR)) IN ('F','FEMALE') THEN 'F'
+                  WHEN CAST(gender AS VARCHAR) LIKE '%तृतीय%' OR CAST(gender AS VARCHAR) LIKE '%ਤੀਜਾ%' THEN 'T' ELSE '?' END AS g
       FROM read_parquet('{root}/*/*/data.parquet', filename=true, union_by_name=true)
       WHERE coalesce(TRY_CAST(not_voter_box AS BOOLEAN), false) = false
     """)
@@ -505,8 +505,9 @@ def run(state, tmp, out):
                       WHEN CAST(section AS VARCHAR) LIKE '%विलोपन%' THEN 'deletions'
                       WHEN CAST(section AS VARCHAR) LIKE '%संशोधन%' THEN 'corrections' ELSE 'other' END AS list,
                  TRY_CAST(age AS INT) AS age,
-                 CASE WHEN CAST(gender AS VARCHAR) LIKE '%महिला%' OR upper(CAST(gender AS VARCHAR)) IN ('F','FEMALE') THEN 'F'
-                      WHEN CAST(gender AS VARCHAR) LIKE '%पुरुष%' OR upper(CAST(gender AS VARCHAR)) IN ('M','MALE') THEN 'M'
+                 CASE WHEN CAST(gender AS VARCHAR) LIKE '%महिला%' OR CAST(gender AS VARCHAR) LIKE '%ਇਸਤਰੀ%' OR upper(CAST(gender AS VARCHAR)) IN ('F','FEMALE') THEN 'F'
+                      WHEN CAST(gender AS VARCHAR) LIKE '%पुरुष%' OR CAST(gender AS VARCHAR) LIKE '%ਪੁਰਸ਼%' OR upper(CAST(gender AS VARCHAR)) IN ('M','MALE') THEN 'M'
+                      WHEN CAST(gender AS VARCHAR) LIKE '%ਤੀਜਾ%' THEN 'T'
                       ELSE '?' END AS g,
                  CASE WHEN coalesce(TRY_CAST(code_ink AS BOOLEAN), false) THEN substr(coalesce(CAST(code AS VARCHAR), ''), 1, 1)
                       ELSE '' END AS reason
