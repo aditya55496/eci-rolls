@@ -239,8 +239,13 @@ def tick(state: str, acs: str, code: str, n: int, hours: float, daily_cap: float
     lock = threading.Lock()
 
     def log(msg):
+        line = time.strftime("%H:%M ") + msg
         with lock:
-            out["log"].append(time.strftime("%H:%M ") + msg)
+            out["log"].append(line)
+        try:
+            print(line, flush=True)
+        except Exception:
+            pass
 
     def reserve(usd):
         with lock:
@@ -312,7 +317,12 @@ def tick(state: str, acs: str, code: str, n: int, hours: float, daily_cap: float
         return sum(k for t, k in fleets.get(st, []) if t.is_alive())
 
     def launch(st, k, target, args):
-        t = threading.Thread(target=target, args=args, daemon=True)
+        def checked():
+            try:
+                target(*args)
+            except Exception as e:  # noqa: BLE001
+                log(f"{st} launch failed: {type(e).__name__}: {e}")
+        t = threading.Thread(target=checked, daemon=True)
         fleets.setdefault(st, []).append((t, k))
         t.start()
 

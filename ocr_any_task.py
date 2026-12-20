@@ -253,6 +253,8 @@ def do_item(hub, item, settings=None, fetch=None, upload=None):
         if r["roll"] in extra:
             r["extra_part"] = True
     voters = [r for r in recs if not r.get("not_voter_box")]
+    if not voters:   # a read PDF that OCR'd to zero voters is a hint/model mismatch, not a done roll: fail loud so it retries, never a silent empty roll
+        raise RuntimeError(f"OCR produced 0 voter records for {rolls} (ac {ac} part {part}); refusing to record an empty roll (likely panH4 hint/model mismatch)")
     nfl = sum(1 for r in voters if r.get("flags"))
     by_roll = {}
     for r in voters:

@@ -344,7 +344,7 @@ def do_captcha(hub, state, ac, roll, spec):
     if end:
         later = [n for n in todo if n > end]
         # one probe checks the assumption: no file just past the main roll's end -> skip the later booths, else fetch all
-        if later and file_ids(hub, spec, state, ac, district, [later[0]]) is None:
+        if later and file_ids(hub, spec, state, ac, district, sorted({later[0], later[-1]})) is None:
             missing += later
             todo = [n for n in todo if n <= end]
             print(f"{roll}/{ac}: parts {later[0]}-{later[-1]} come after the main roll's last booth {end}: skipped", flush=True)
