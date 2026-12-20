@@ -189,6 +189,8 @@ def plan_fetch(code, S, P, acs, rolls, window):
 
 
 def plan_ocr(hub, code, S, P, acs, a):
+    if code == "S19" and a.nohint:
+        raise ValueError("S19 panH4 requires 2027 hints")
     only = set(ints(a.parts))
     items, held = [], {}
     have = all_keys(P["ocr"])
@@ -214,7 +216,16 @@ def plan_ocr(hub, code, S, P, acs, a):
                     items.append({"key": f"{code}/{ac}/{part}", "payload": {
                         "v": 1, "state": code, "ac": ac, "part": part, "lang": S["lang"], "keys": keys,
                         "hints": hints, "model_set": mset, **({"extra_rolls": extra} if extra else {})}})
-        # older rolls: s1d-labs formocr groups '<st>/<group>/<ac>/<part>' (payload v 2, no-hint set); a group waits
+        # Older Punjab forms also use panH4. Compute this independently of the SIR pair:
+        # the pair may already be queued while these rolls are still arriving.
+        form_hints = None
+        if code == "S19":
+            hint_id = R.roll_id(code, S["hint_roll"])
+            if f"{hint_id}/{ac}" not in text_done:
+                held[ac] = "no hints yet"
+                continue
+            form_hints = f"{P['text']}/hints/{hint_id}/{ac}.jsonl.gz"
+        # Older rolls use payload v2. A group waits
         # until every roll of it that was asked for this AC is fetched (draft first: its readings are the final's cache)
         for gid, rids in ocr_rolls_of(code, S, P, ac).items():
             # --parts re-plans named parts of a group already seeded (a hole filled later: 2024 GE AC 19 part 19, 2026-12-01)
@@ -229,7 +240,7 @@ def plan_ocr(hub, code, S, P, acs, a):
                 keys = {rid: sums[rid]["keys"][str(part)] for rid in rids if str(part) in sums[rid]["keys"]}
                 items.append({"key": f"{code}/{gid}/{ac}/{part}", "payload": {
                     "v": 2, "state": code, "ac": ac, "part": part, "lang": S["lang"], "keys": keys,
-                    "hints": None, "model_set": S["form_set"], "roll_group": gid}})
+                    "hints": form_hints, "model_set": S["form_set"], "roll_group": gid}})
     seed(P["ocr"], items, "ocr")
     print(f"ocr held: {len(held)} ACs" + (f" (e.g. AC {next(iter(held))}: {next(iter(held.values()))})" if held else ""))
 
