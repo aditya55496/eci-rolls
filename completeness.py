@@ -19,6 +19,114 @@ from scrape_hub_client import HubClient
 STATUSES = ("pending", "claimed", "failed", "done")
 
 
+def audit_s19(entries, read_index, present, acs=None, proven_absent=frozenset()):
+    """Audit stored inputs, independently of queue depth. Proofs are independently
+    reviewed (roll/ac, part) pairs. Never derive them from a fetcher's missing list.
+    """
+    state = R.state("S19")
+    scope = state["acs"] if acs is None else list(acs)
+    if not scope or len(set(scope)) != len(scope) or not set(scope) <= set(state["acs"]):
+        raise ValueError("invalid AC scope")
+    ids = [R.roll_id("S19", r) for r in state["run_rolls"]]
+    if set(state["acs"]) != set(range(1, 118)) or len(ids) != 7 or len(set(ids)) != 7:
+        raise ValueError("expected 117 ACs and seven unique Punjab rolls")
+    seen = collections.defaultdict(list)
+    for stage, key, status in entries:
+        seen[key].append((stage, status))
+    projects = R.projects("S19")
+    gaps = {}
+    verified_files = 0
+    for ac in scope:
+        for rid in ids:
+            key = f"{rid}/{ac}"
+            if len(seen[key]) != 1:
+                gaps[key] = "duplicate" if seen[key] else "unseeded"
+                continue
+            stage, status = seen[key][0]
+            if status != "done":
+                gaps[key] = status
+                continue
+            m = read_index(stage, key)
+            if not m or (m.get("state"), m.get("roll"), m.get("ac")) != ("S19", rid, ac):
+                gaps[key] = "missing or mismatched index"
+                continue
+            try:
+                listed, stored, missing, extra = (set(m[k]) for k in ("listed","stored","missing","extra"))
+                if any(len(set(m[k])) != len(m[k]) or any(type(n) is not int or n < 1 for n in m[k])
+                       for k in ("listed","stored","missing","extra")):
+                    raise ValueError
+                keys = m["keys"]
+                prefix = f"{projects[stage]}/pdf/{key}/"
+                if (not listed or not stored or stored & missing or listed & extra
+                        or stored != (listed - missing) | extra or not missing <= listed
+                        or set(keys) != {str(n) for n in stored}
+                        or len(set(keys.values())) != len(stored)
+                        or any(not k.startswith(prefix) or not k.endswith(".pdf")
+                               or "/" in k[len(prefix):] for k in keys.values())):
+                    raise ValueError
+            except (AttributeError, TypeError, ValueError, KeyError):
+                gaps[key] = "invalid inventory"
+                continue
+            objects = set(keys.values())
+            found = present(objects)
+            verified_files += len(objects & found)
+            if found != objects:
+                gaps[key] = "missing or invalid PDF"
+            elif m.get("partial") is not False or m.get("errors") != {}:
+                gaps[key] = "partial or errors"
+            elif any((key, n) not in proven_absent for n in missing):
+                gaps[key] = "unverified absence"
+    expected = len(ids) * len(scope)
+    return dict(expected=expected, verified=expected-len(gaps), unresolved=len(gaps),
+                pdfs_checked_ok=verified_files, reasons=dict(collections.Counter(gaps.values())))
+
+
+def reconcile_s19(acs=None):
+    """Run before archival. Read signed R2 objects without persisting PDFs or URLs."""
+    import concurrent.futures as futures
+    import requests
+
+    projects = R.projects("S19")
+    entries = [(stage, item["key"], status) for stage in ("fetch", "fetch_ar", "fetch_in")
+               for status, items in EP.queue(projects[stage]).items() for item in items]
+    hub = HubClient(projects["fetch"], note="S19 read-only reconciliation")
+    def read(stage, key):
+        return EP.read_json(hub, f"{projects[stage]}/parts/{key}.json")
+
+    def check(pair):
+        key, url = pair
+        try:
+            with requests.get(url, timeout=(8, 45), stream=True) as r:
+                if r.status_code != 200:
+                    return None
+                first, tail = b"", b""
+                for block in r.iter_content(65536):
+                    if not first:
+                        first = block[:5]
+                    tail = (tail + block)[-1024:]
+                return key if first == b"%PDF-" and b"%%EOF" in tail else None
+        except requests.RequestException:
+            return None
+
+    def present(keys):
+        keys = sorted(keys)
+        project = keys[0].split("/", 1)[0]
+        ok = set()
+        for i in range(0, len(keys), 100):
+            batch = keys[i:i+100]
+            urls = hub.read_urls(project, batch)
+            ok.update(k for k in pool.map(check, [(k, urls[k]) for k in batch]) if k)
+        return ok
+
+    try:
+        with futures.ThreadPoolExecutor(6) as pool:
+            report = audit_s19(entries, read, present, acs)
+        print(json.dumps(report, sort_keys=True), flush=True)
+        return 1 if report["unresolved"] else 0
+    finally:
+        hub.close(state="finished", note="inventory checked")
+
+
 def main(code):
     S, P = R.state(code), R.projects(code)
     q = {st: EP.queue(P[st]) for st in P}
@@ -101,4 +209,6 @@ def main(code):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["S19"]:
+        sys.exit(reconcile_s19())
     main(sys.argv[1] if len(sys.argv) > 1 else "S28")
